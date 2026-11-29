@@ -524,9 +524,19 @@ function mountPanel(): void {
             setHint('已开启「不下载快照」，直接进入删除…');
           } else {
             setHint('生成快照…');
-            const metas = targets
-              .map(row => state.index.get(row.id!))
-              .filter((meta): meta is SessionMeta => Boolean(meta));
+            // Fail closed: a target missing from the previewed index means the list changed
+            // under us, so refuse to snapshot-and-delete rather than silently skip it.
+            // Note: meta.updatedAt here is the preview-time value (the messages are fetched
+            // fresh); the delete gate re-checks updatedAt right before DELETE and aborts if
+            // it drifted, so the snapshot's timestamp is only decorative.
+            const metas: SessionMeta[] = [];
+            for (const row of targets) {
+              const meta = state.index.get(row.id!);
+              if (!meta) {
+                throw new Error(`${(row.id ?? '').slice(0, 8)} 已不在最新会话列表中`);
+              }
+              metas.push(meta);
+            }
             const snapshots = await captureSnapshots(transport, metas);
             const snapName = `dsx-snapshots-${stamp()}.json`;
             download(snapName, JSON.stringify(snapshots, null, 2));
@@ -595,8 +605,8 @@ function mountPanel(): void {
           }
           setHint(`完成：已验证删除 ${reconciled.filter(r => r.status === 'deleted').length} 条，仍在列表 ${still} 条${verify ? '' : '（复核失败）'}${skipBox.checked ? '（未备份快照）' : ''}`);
           // One-click delete done: refresh the page so the deleted session actually leaves
-          // the sidebar. Only when the verify confirmed nothing is still there (or failed
-          // to confirm — a torn refresh beats a stale list that still shows the session).
+          // the sidebar. Only when the verify confirmed nothing is still there; a failed
+          // verify keeps the page so the user can see which sessions are still listed.
           if (verify && still === 0) {
             location.reload();
           }

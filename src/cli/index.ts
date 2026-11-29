@@ -193,7 +193,11 @@ async function main(): Promise<number> {
     link: sanitizeLinkForReport(item.link),
     kind: item.link.kind,
     id: item.id,
-    title: item.title ? maskTitle(item.title, args.maskTitle) : item.id,
+    title: item.title
+      ? item.action === 'reject'
+        ? item.title
+        : maskTitle(item.title, args.maskTitle)
+      : item.id,
     updatedAt: item.updatedAt,
     pinned: item.pinned,
     action: item.action,
@@ -409,7 +413,7 @@ async function main(): Promise<number> {
     verify = verified.verify;
     if (!verified.verify) {
       verifyFailed = true;
-      console.error('[verify] 复核失败');
+      console.error(`[verify] 复核失败：${verified.verifyError ?? '未知错误'}`);
     } else {
       appendAudit(
         verified.verify.map(entry => ({

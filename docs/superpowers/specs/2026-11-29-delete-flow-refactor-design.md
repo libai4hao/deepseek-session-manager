@@ -92,21 +92,21 @@ export interface ClassifiedLink {
 export function classifyLinks(
   links: ParsedLink[],
   index: Map<string, SessionMeta>,
-  options: { protectPinned: boolean; doneIds?: ReadonlySet<string>; metaById?: Map<string, SessionMeta> },
+  options: { protectPinned: boolean; doneIds?: ReadonlySet<string> },
 ): ClassifiedLink[]
 
 // 2. 删除前复核：统一「一次性重列 + 缓存 + guardLink + updatedAt 比对」。
-//    返回一次重列的 index（复用给整个队列），替代 CLI 每项重列与油猴手动缓存。
+//    返回一次重列得到的会话列表（调用方自行 buildIndex），替代 CLI 每项重列与油猴手动缓存。
 export async function buildDeleteGate(
   transport: Transport,
   ids: readonly string[],
   onPage?: (page: number, collected: number) => void,
-): Promise<Map<string, SessionMeta>>
+): Promise<SessionMeta[]>
 
 // 对单个目标做删除前校验：guard + updatedAt 精确匹配。不匹配即抛错（runQueue 捕获为
 // PRE_DELETE_VALIDATION_FAILED 并中止，与现状一致）。
 export function assertDeletable(
-  link: ParsedLink,
+  id: string,
   gateIndex: Map<string, SessionMeta>,
   expectedUpdatedAt: number,
   options: { protectPinned: boolean },

@@ -107,12 +107,18 @@ export async function verifyAndReconcile(
   transport: Transport,
   ids: string[],
   results: ExecResult[],
-): Promise<{ results: ExecResult[]; verify?: Array<{ id: string; stillThere: boolean }> }> {
+): Promise<{
+  results: ExecResult[];
+  verify?: Array<{ id: string; stillThere: boolean }>;
+  verifyError?: string;
+}> {
   let verify: Array<{ id: string; stillThere: boolean }> | undefined;
+  let verifyError: string | undefined;
   try {
     verify = await verifyDeleted(transport, ids);
-  } catch {
+  } catch (error) {
     verify = undefined;
+    verifyError = error instanceof Error ? error.message : String(error);
   }
-  return { results: reconcileDeletedResults(results, verify), verify };
+  return { results: reconcileDeletedResults(results, verify), verify, verifyError };
 }

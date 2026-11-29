@@ -123,8 +123,9 @@ describe('verifyAndReconcile', () => {
       async post<T>(): Promise<ApiResult<T>> { return { http: 200, code: 0 } as ApiResult<T>; },
     };
     const results: ExecResult[] = [{ id: A, status: 'deleted', attempts: 1, ms: 1 }];
-    const { results: out, verify } = await verifyAndReconcile(transport, [A], results);
+    const { results: out, verify, verifyError } = await verifyAndReconcile(transport, [A], results);
     expect(verify).toBeUndefined();
+    expect(verifyError).toBe('network down');
     expect(out[0]).toMatchObject({ status: 'failed', reason: 'VERIFY_FAILED' });
   });
 });
