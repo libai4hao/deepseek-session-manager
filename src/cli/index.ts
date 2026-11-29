@@ -4,15 +4,16 @@ import { join } from 'node:path';
 import { ApiFailure, authHeaders, classifyResult } from '../core/http';
 import { createFetchTransport } from '../core/transport';
 import { dedupeLinks, parseLinks, sanitizeLinkForReport, splitLines } from '../core/parser';
-import { buildIndex, guardLink } from '../core/guard';
-import { getAccountId, getMessages, listSessions, verifyDeleted } from '../core/repository';
+import { buildIndex } from '../core/guard';
+import { getAccountId, getMessages, listSessions } from '../core/repository';
 import { runQueue } from '../core/executor';
+import { assertDeletable, buildDeleteGate, classifyLinks, verifyAndReconcile } from '../core/flow';
 import { buildSnapshot, snapshotFileName, snapshotMatchesMeta, validateSnapshot, assertUsableBackups } from '../core/snapshot';
 import { decryptSnapshot, encryptSnapshot, encryptedSnapshotFileName, validateEncryptedSnapshot } from './snapshot-crypto';
 import { execResultToAudit, hashId, toAuditLine, type AuditEvent } from '../core/audit';
 import type { ExecResult, SessionMeta } from '../core/types';
 import { parseArgs, USAGE, type CliArgs } from './args';
-import { checkResumeAccount, completedIds, markSnapshots, mergeResults, progressPath, readProgress, reconcileDeletedResults, reusableSnapshots, writeProgress } from './progress';
+import { checkResumeAccount, completedIds, markSnapshots, mergeResults, progressPath, readProgress, reusableSnapshots, writeProgress } from './progress';
 import { HARD_BATCH_LIMIT, exceedsBatchLimit } from '../core/batch';
 import { readStorageState, type AccountState } from './state';
 import { renderMarkdown, resolveExitCode, type PlanItem, type Report, type ReportMode } from './report';
@@ -185,48 +186,20 @@ async function main(): Promise<number> {
   }
   const doneIds = completedIds(storedProgress);
 
-  const plan: PlanItem[] = links.map(link => {
-    const reportLink = sanitizeLinkForReport(link);
-    if (link.kind === 'session' && link.id && doneIds.has(link.id)) {
-      const meta = metaById.get(link.id);
-      return {
-        link: reportLink,
-        kind: link.kind,
-        id: link.id,
-        title: maskTitle(meta?.title ?? link.id, args.maskTitle),
-        updatedAt: meta?.updatedAt,
-        pinned: meta?.pinned,
-        action: 'skip',
-        code: 'RESUME_DONE',
-        detail: '断点续跑：该会话已完成，跳过',
-      };
-    }
-
-    const outcome = guardLink(link, index, { protectPinned: args.protectPinned });
-
-    if (outcome.ok && outcome.meta) {
-      return {
-        link: reportLink,
-        kind: link.kind,
-        id: outcome.meta.id,
-        title: maskTitle(outcome.meta.title, args.maskTitle),
-        updatedAt: outcome.meta.updatedAt,
-        pinned: outcome.meta.pinned,
-        action: 'delete',
-        detail: '归属校验通过',
-      };
-    }
-
-    return {
-      link: reportLink,
-      kind: link.kind,
-      id: link.id,
-      title: link.id,
-      action: 'reject',
-      code: outcome.code,
-      detail: outcome.detail,
-    };
-  });
+  const plan: PlanItem[] = classifyLinks(links, index, {
+    protectPinned: args.protectPinned,
+    doneIds,
+  }).map(item => ({
+    link: sanitizeLinkForReport(item.link),
+    kind: item.link.kind,
+    id: item.id,
+    title: item.title ? maskTitle(item.title, args.maskTitle) : item.id,
+    updatedAt: item.updatedAt,
+    pinned: item.pinned,
+    action: item.action,
+    code: item.code,
+    detail: item.detail,
+  }));
 
   printPlan(plan);
 
@@ -385,6 +358,11 @@ async function main(): Promise<number> {
     }
 
     console.log('');
+    // One fresh listing for the whole queue builds the gate once; assertDeletable then
+    // checks existence/pin/updatedAt per item against it (per-item re-listing tripled
+    // the wait for no extra safety).
+    const expectedUpdatedAt = new Map(ids.map(id => [id, metaById.get(id)?.updatedAt]));
+    let gateIndex: Map<string, SessionMeta> | null = null;
     results = await runQueue(
       transport,
       ids,
@@ -397,16 +375,10 @@ async function main(): Promise<number> {
       },
       {
         beforeDelete: async id => {
-          const freshIndex = buildIndex(await listSessions(transport));
-          const link = links.find(candidate => candidate.id === id);
-          const outcome = link ? guardLink(link, freshIndex, { protectPinned: args.protectPinned }) : undefined;
-          if (!outcome?.ok || !outcome.meta || outcome.meta.id !== id) {
-            throw new Error(`${id} 已不存在、归属变化或不再允许删除`);
+          if (!gateIndex) {
+            gateIndex = buildIndex(await buildDeleteGate(transport, ids));
           }
-          const snapshot = savedSnapshots.get(id);
-          if (snapshot && !snapshotMatchesMeta(snapshot, outcome.meta)) {
-            throw new Error(`${id} 在快照生成后已更新，需重新预览并备份`);
-          }
+          assertDeletable(id, gateIndex, expectedUpdatedAt.get(id)!, { protectPinned: args.protectPinned });
         },
         onStart: (id, position, total) => {
           process.stdout.write(`[${position + 1}/${total}] ${id.slice(0, 8)} … `);
@@ -433,10 +405,14 @@ async function main(): Promise<number> {
   let verify: Array<{ id: string; stillThere: boolean }> | undefined;
   let verifyFailed = false;
   if (mode === 'delete' && ids.length > 0) {
-    try {
-      verify = await verifyDeleted(transport, ids);
+    const verified = await verifyAndReconcile(transport, ids, results);
+    verify = verified.verify;
+    if (!verified.verify) {
+      verifyFailed = true;
+      console.error('[verify] 复核失败');
+    } else {
       appendAudit(
-        verify.map(entry => ({
+        verified.verify.map(entry => ({
           ts: new Date().toISOString(),
           event: 'verify' as const,
           sessionId: entry.id,
@@ -445,14 +421,9 @@ async function main(): Promise<number> {
           note: entry.stillThere ? '删除后仍在列表中' : '已从列表消失',
         })),
       );
-    } catch (error) {
-      verifyFailed = true;
-      console.error(`[verify] 复核失败：${String(error)}`);
     }
-  }
 
-  if (mode === 'delete') {
-    const reconciled = reconcileDeletedResults(results, verify);
+    const reconciled = verified.results;
     const corrections: AuditEvent[] = [];
     for (let index = 0; index < results.length; index += 1) {
       if (results[index].status === reconciled[index].status) continue;
