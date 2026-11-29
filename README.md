@@ -24,17 +24,17 @@
 | 分享页拒绝 | ✅ | ✅ | `/share/` 只读，无接口权限 |
 | 归属校验 | ✅ | ✅ | 必须在本账号列表命中；未命中即拒绝，不盲删 |
 | 置顶保护 | ✅ 固定开启 | ✅ `--include-pinned` 可关 | 置顶会话默认跳过 |
-| 删除前快照 | ✅ 下载 JSON 并确认保存 | ✅ `snapshots/` | 仅实际执行时生成；失败、空快照或版本过期即中止删除 |
+| 删除前快照 | ✅ 默认跳过，可勾选下载 | ✅ `snapshots/` | 油猴默认不备份、点删除即删；勾选后下载 JSON 并确认保存才删。CLI 仅实际执行时生成；失败、空快照或版本过期即中止删除 |
 | 快照加密 | — | ✅ `--snapshot-encrypt` | scrypt + AES-256-GCM；固定参数与完整认证标签校验，文件名不含标题 |
 | 仅导出（不删） | — | ✅ `--export-only` | 与 `--apply` 互斥；适合先备份后决定 |
-| 预演（dry-run） | ✅ 默认勾选 | ✅ 默认开启 | 不拉消息、不写快照、不调删除接口；只写报告与审计 |
+| 预演（dry-run） | ✅ 默认不勾选，点删除即删 | ✅ 默认开启 | 不拉消息、不写快照、不调删除接口；油猴勾选后只预览，CLI 不加 `--apply` 即为预演 |
 | 串行限速 | ✅ 500ms / 20 条 / 10s | ✅ 三个参数可配 | 不并发，宁可慢 |
 | 删除形态自适应 | ✅ | ✅ | 422 → 单数体切数组体 |
 | 鉴权失效中止 | ✅ | ✅ | `401` / `code 40003` → 余下标 `ABORTED` |
 | 失败重试 | ✅ 2 次 | ✅ `--retries` | 5xx/429 退避 1/2/4s；403 冷却 30s |
 | 删后复核 | ✅ | ✅ | 未复核或仍在列表的结果降级为失败，不记完成 |
 | 审计 | ✅ 本地存储 + 下载 | ✅ `audit.jsonl` | 追加写、脱敏，账号只存 sha256 前 8 字节 |
-| 批量确认 | ✅ >5 条输入 `DELETE` | ✅ `--yes` | 单次硬上限 50 条 |
+| 批量确认 | — 油猴点删除即删，无二次确认（DeepSeek 官方页已有防误触） | ✅ `--yes` | 仅 CLI >5 条需 `--yes`；单次硬上限 50 条 |
 | 断点续跑 | — | ✅ `--resume` | 只跳过带复核证据的完成项；快照 id 与更新时间必须匹配当前会话 |
 | 持久安装 | ✅ 油猴 / MV3 壳 | — | 刷新不失效；MV3 产物在 `dist/extension/` |
 | 标题打码 | — | ✅ `--mask-title` | 同时作用于报告、审计与快照文件名；不改变快照内容 |
@@ -63,7 +63,7 @@ MV3 壳没有额外权限：`content_scripts` 只匹配 `chat.deepseek.com`，�
 1. 浏览器安装 Tampermonkey / Violentmonkey
 2. 把 `dist/dsx.user.js` 拖进扩展的脚本管理页安装
 3. 打开 `chat.deepseek.com` 任意会话，当前会话会在左侧会话栏自动高亮，页面右侧中部出现 `DSX` 悬浮球
-4. 粘贴会话链接 → **解析并预览**（单条会自动滚到侧栏对应条目并高亮）→ 看清标题与时间 → 取消"仅预演" → 执行删除 → 快照下载后面板出现「已保存，继续删除 / 取消」，点前者才会开始删除（不必再手输 SAVED）。确实不需要备份时可勾选 **不下载快照**：会同时跳过快照和这一步确认（选择会被记住），完成提示里会标注“未备份快照”。链接框留空点 **解析并预览** 等同于预览当前这条会话；点 **执行删除** 时若还没有预览结果，会先按当前会话（或框里的链接）自动解析再弹确认，不必先点预览。也可以直接点 **定位当前会话**：链接框为空时定位当前这条（新会话没有 id 时退化为列表第一条）；框里已有粘贴内容时，会先自动预览、再定位输入里的第一条可定位会话。
+4. 打开会话页即可，默认 **不预演、不下载快照、无二次确认**——点 **执行删除** 就直接删除当前会话，删除成功并复核通过后自动刷新页面。链接框留空即按当前会话处理，粘贴了链接则按链接里的会话处理（未先预览时会自动解析）；防误触交给 DeepSeek 官方页面，本工具不再弹确认框。需要留档时取消勾选 **不下载快照**（选择会被记住）：删除前先下载快照 JSON，面板出现「已保存，继续删除 / 取消」，点前者才开始删除。想先看清楚再决定时勾选 **仅预演**：只列清单，不拉消息、不写快照、不调删除接口。也可以点 **定位当前会话**：链接框为空时定位当前这条（新会话没有 id 时退化为列表第一条）；框里已有粘贴内容时，会先自动预览、再定位输入里的第一条可定位会话。
 
 ### CLI 端
 
@@ -94,15 +94,15 @@ DSX_SNAPSHOT_PASSWORD='...' node dist/dsx-cli.mjs --state auth.json --file links
 
 ## 安全模型
 
-删除在 DeepSeek 侧**不可撤销**，所以工具把"阻止误删"放在"删得快"前面：
+删除在 DeepSeek 侧**不可撤销**。CLI 把"阻止误删"放在"删得快"前面（默认预演、快照前置、`--yes` 确认）；油猴端按"删得快"设计——默认不预演、不备份、无二次确认，点删除即删、删完刷新，防误触交给 DeepSeek 官方页面。两端的共同底线是：
 
 | 闸门 | 行为 |
 |---|---|
-| Dry-run 默认开 | CLI 不加 `--apply` 不调删除接口、也不写快照；油猴默认勾选"仅预演" |
+| Dry-run 默认开（仅 CLI） | CLI 不加 `--apply` 不调删除接口、也不写快照；油猴已改为默认不预演、点删除即删（勾选"仅预演"才预演） |
 | 归属校验 | 列表未命中即拒绝，返回 `NOT_FOUND`，不会试着删一下看看 |
-| 快照前置 | 实际删除前先拉全文落盘；油猴需确认下载成功，CLI 复用快照须匹配会话 id 与 `updatedAt` |
-| 删除前最终校验 | 每次实际 POST（含重试/形态切换）前重拉列表；目标消失、归属变化、置顶或快照版本过期即中止后续删除 |
-| 批量确认 | 超过 5 条需 `--yes`；单次硬上限 50 条 |
+| 快照前置 | CLI 实际删除前先拉全文落盘，复用快照须匹配会话 id 与 `updatedAt`；油猴默认跳过快照（点删除即删，无确认），取消勾选"不下载快照"后才下载并要求确认保存 |
+| 删除前最终校验 | 删除开始前一次性重拉列表并缓存；每次实际 POST 前用缓存重验目标归属、置顶与 `updatedAt`（CLI），目标消失、归属变化或已更新即中止后续删除 |
+| 批量确认 | 仅 CLI 超过 5 条需 `--yes`；单次硬上限 50 条；油猴无二次确认 |
 | 置顶保护 | `pinned` 会话默认跳过，`--include-pinned` 才处理 |
 | 审计与脱敏 | 只记会话 id/标题/时间/结果；token、cookie 从不落盘；错误文本过 `redactSecrets` |
 
@@ -153,4 +153,4 @@ pnpm build        # esbuild + MV3 打包
 
 ## English
 
-DSX is a small enhancement layer for DeepSeek's web chat with exactly two jobs: highlight the conversation you are currently reading in the left sidebar, and delete the personal session behind a given chat URL — with ownership checks, dry-run by default, snapshots, rate limiting and a JSONL audit trail. Ships as a userscript, an MV3 extension shell, and a CLI sharing one TypeScript core. Also supports `--export-only`, `--resume`, and AES-GCM encrypted snapshots. Unofficial; self-hosted; your own account only.
+DSX is a small enhancement layer for DeepSeek's web chat with exactly two jobs: highlight the conversation you are currently reading in the left sidebar, and delete the personal session behind a given chat URL. The userscript is built for speed — one click deletes the current session and refreshes the page, with no dry-run, no snapshot and no confirmation by default (DeepSeek's own page handles misclick protection). The CLI is built for safety — ownership checks, dry-run by default, snapshots, rate limiting and a JSONL audit trail, plus `--export-only`, `--resume` and AES-GCM encrypted snapshots. Both ship from one TypeScript core, as a userscript, an MV3 extension shell and a CLI. Unofficial; self-hosted; your own account only.

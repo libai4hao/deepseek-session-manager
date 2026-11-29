@@ -123,7 +123,11 @@ export async function verifyAndReconcile(
   transport: Transport,
   ids: string[],
   results: ExecResult[],
-): Promise<{ results: ExecResult[]; verify?: Array<{ id: string; stillThere: boolean }> }>
+): Promise<{
+  results: ExecResult[];
+  verify?: Array<{ id: string; stillThere: boolean }>;
+  verifyError?: string; // verifyDeleted 抛错时的原始错误，供调用方记审计日志；verify 缺失即复核失败
+}>
 ```
 
 **统一重列粒度（关键决策）**：CLI 当前每项 `beforeDelete` 全量 `listSessions()` 是遗留低效实现，油猴注释已实测「每项重列三次等待没有额外收益（14 页 × 100）」。统一为**一次性重列 + 缓存**，CLI 也改为一次性，`assertDeletable` 在每次 `beforeDelete` 里用缓存 index 做 guard + `updatedAt` 比对（`snapshot.updatedAt` 与 `expectedUpdatedAt` 等价，因为快照与预览来自同一次 meta）。
