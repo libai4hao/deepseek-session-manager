@@ -90,8 +90,42 @@ describe('listSessions pagination safety', () => {
 
     await listSessions(transport);
 
+    expect(paths[1]).toContain('lte_cursor.pinned=false');
     expect(paths[1]).toContain('lte_cursor.updated_at=3');
     expect(paths[1]).not.toContain('before_seq_id=0');
+  });
+
+  it('keeps paging when the inclusive time cursor only repeats the boundary session', async () => {
+    const paths: string[] = [];
+    const pages = [
+      { chat_sessions: [{ id: 'a', updated_at: 3, seq_id: null, pinned: false }], has_more: true },
+      {
+        chat_sessions: [
+          { id: 'a', updated_at: 3, seq_id: null, pinned: false },
+          { id: 'b', updated_at: 2, seq_id: null, pinned: false },
+        ],
+        has_more: false,
+      },
+    ];
+    const transport: Transport = {
+      async get<T>(path: string): Promise<ApiResult<T>> {
+        paths.push(path);
+        return { http: 200, code: 0, data: pages.shift() } as ApiResult<T>;
+      },
+      async post<T>(): Promise<ApiResult<T>> {
+        return { http: 200, code: 0 } as ApiResult<T>;
+      },
+    };
+
+    const sessions = await listSessions(transport);
+
+    expect(sessions.map(session => session.id)).toEqual(['a', 'b']);
+    expect(paths[1]).toContain('lte_cursor.pinned=false');
+  });
+
+  it('still refuses a repeated time page that adds nothing new', async () => {
+    const page = { chat_sessions: [{ id: 'a', updated_at: 3, seq_id: null, pinned: false }], has_more: true };
+    await expect(listSessions(transportFor([page, page, page]), { maxPages: 5 })).rejects.toThrow(/游标未推进/);
   });
 });
 

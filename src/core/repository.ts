@@ -81,10 +81,13 @@ export async function listSessions(
   for (let page = 0; page < maxPages; page += 1) {
     let path = `/api/v0/chat_session/fetch_page?count=${pageSize}`;
     if (cursor !== null && mode !== null) {
+      // Measured on the live site: time paging only works with BOTH cursor fields,
+      // `lte_cursor.pinned=false&lte_cursor.updated_at=<ts>`. With updated_at alone the
+      // server replays the first page forever, which used to abort the whole listing.
       path +=
         mode === 'seq'
           ? `&before_seq_id=${cursor}`
-          : `&lte_cursor.updated_at=${cursor}`;
+          : `&lte_cursor.pinned=false&lte_cursor.updated_at=${cursor}`;
     }
 
     const result = await transport.get<Record<string, unknown>>(path);
@@ -102,11 +105,13 @@ export async function listSessions(
 
     const batch = biz['chat_sessions'] as Array<Record<string, unknown>>;
 
+    let added = 0;
     for (const item of batch) {
       const meta = toMeta(item);
       if (!seen.has(meta.id)) {
         seen.add(meta.id);
         sessionsOut.push(meta);
+        added += 1;
       }
     }
 
@@ -148,7 +153,9 @@ export async function listSessions(
       }
     }
 
-    if (candidate === cursor) {
+    // The time cursor is inclusive, so one boundary session repeats by design; only a
+    // page that contributes nothing new AND keeps the same cursor is a real stall.
+    if (added === 0 && candidate === cursor) {
       throw new Error(`分页游标未推进（${mode}: ${candidate}）；拒绝在重复页面上空转并返回不完整列表`);
     }
 
