@@ -103,7 +103,9 @@ function mountPanel(): void {
 
   const host = document.createElement('div');
   host.id = HOST_ID;
-  host.style.cssText = 'position:fixed;right:16px;bottom:16px;z-index:2147483647;';
+  // Right edge, vertically centred: the bottom-right corner was easy to miss under
+  // DeepSeek's own composer and download bars (feedback 2026-11-29).
+  host.style.cssText = 'position:fixed;right:16px;top:calc(50% - 23px);z-index:2147483647;';
   const shadow = host.attachShadow({ mode: 'open' });
 
   shadow.innerHTML = `
@@ -113,7 +115,7 @@ function mountPanel(): void {
       .ball { width: 46px; height: 46px; border-radius: 50%; background: #111827; color: #fff; display: flex;
               align-items: center; justify-content: center; font-weight: 700; cursor: pointer; user-select: none;
               box-shadow: 0 8px 24px rgba(0,0,0,.18); letter-spacing: .5px; }
-      .panel { position: fixed; right: 16px; bottom: 74px; width: 380px; max-height: 72vh; display: none;
+      .panel { position: fixed; right: 74px; top: 50%; transform: translateY(-50%); width: 380px; max-height: 72vh; display: none;
                flex-direction: column; background: #fff; border: 1px solid #e5e7eb; border-radius: 12px;
                box-shadow: 0 12px 40px rgba(0,0,0,.16); overflow: hidden; }
       .panel.open { display: flex; }
@@ -157,7 +159,6 @@ function mountPanel(): void {
         <div class="bar">
           <button id="fill">定位当前会话</button>
           <button id="preview">解析并预览</button>
-          <button id="locate">定位侧栏</button>
           <label class="dry"><input type="checkbox" id="dry" checked>仅预演（不删除）</label>
         </div>
         <div class="rows"><div class="empty">粘贴链接后点「解析并预览」。</div></div>
@@ -181,7 +182,6 @@ function mountPanel(): void {
   const previewBtn = shadow.querySelector<HTMLButtonElement>('#preview')!;
   const auditBtn = shadow.querySelector<HTMLButtonElement>('#audit')!;
   const fillBtn = shadow.querySelector<HTMLButtonElement>('#fill')!;
-  const locateBtn = shadow.querySelector<HTMLButtonElement>('#locate')!;
   let deleting = false;
 
   // The red button must not look live while dry-run is on: that silent no-op read as a
@@ -203,9 +203,17 @@ function mountPanel(): void {
   ball.addEventListener('click', () => panel.classList.toggle('open'));
   shadow.querySelector('.x')!.addEventListener('click', () => panel.classList.remove('open'));
 
+  // One locate action only: the old pair ("定位当前会话" + "定位侧栏") both ended in
+  // locateSession(), so they merged into this button; parsed rows stay clickable.
   fillBtn.addEventListener('click', () => {
-    textarea.value = location.href;
-    void locate(sessionIdFromHref(location.href) ?? undefined);
+    const currentId = sessionIdFromHref(location.href);
+    if (!currentId) {
+      setHint('当前页面不是会话页，没有可定位的会话；粘贴链接后点「解析并预览」');
+      return;
+    }
+    // Fill only when the box is empty: never wipe a batch of links the user pasted.
+    if (!textarea.value.trim()) textarea.value = location.href;
+    void locate(currentId);
   });
 
   const locate = async (id?: string): Promise<void> => {
@@ -226,7 +234,6 @@ function mountPanel(): void {
     }
   };
 
-  locateBtn.addEventListener('click', () => void locate());
   rowsBox.addEventListener('click', event => {
     const row = (event.target as HTMLElement).closest<HTMLElement>('[data-locate]');
     const id = row?.dataset.locate;
@@ -286,7 +293,6 @@ function mountPanel(): void {
 
     previewBtn.disabled = true;
     applyBtn.disabled = true;
-    locateBtn.disabled = true;
     setHint('读取会话列表…');
 
     try {
@@ -339,7 +345,6 @@ function mountPanel(): void {
     } finally {
       previewBtn.disabled = false;
       applyBtn.disabled = false;
-      locateBtn.disabled = false;
     }
   };
 

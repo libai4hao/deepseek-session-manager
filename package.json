@@ -1,6 +1,6 @@
 {
   "name": "deepseek-session-manager",
-  "version": "0.4.2",
+  "version": "0.4.3",
   "description": "Link-driven manager for DeepSeek web chat sessions: parse a session link, verify ownership, snapshot, delete and audit.",
   "type": "module",
   "license": "MIT",
@@ -42,3 +42,4 @@
     "vitest": "^2.1.0"
   }
 }
+
