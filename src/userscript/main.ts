@@ -203,19 +203,6 @@ function mountPanel(): void {
   ball.addEventListener('click', () => panel.classList.toggle('open'));
   shadow.querySelector('.x')!.addEventListener('click', () => panel.classList.remove('open'));
 
-  // One locate action only: the old pair ("定位当前会话" + "定位侧栏") both ended in
-  // locateSession(), so they merged into this button; parsed rows stay clickable.
-  fillBtn.addEventListener('click', () => {
-    const currentId = sessionIdFromHref(location.href);
-    if (!currentId) {
-      setHint('当前页面不是会话页，没有可定位的会话；粘贴链接后点「解析并预览」');
-      return;
-    }
-    // Fill only when the box is empty: never wipe a batch of links the user pasted.
-    if (!textarea.value.trim()) textarea.value = location.href;
-    void locate(currentId);
-  });
-
   const locate = async (id?: string): Promise<void> => {
     const target = id ?? state.rows.find(row => row.status === 'ok' && row.id)?.id;
     if (!target) {
@@ -347,6 +334,42 @@ function mountPanel(): void {
       applyBtn.disabled = false;
     }
   };
+
+  // 「定位当前会话」双态：盒子没被动过 → 定位当前页这条；用户粘了链接 → 先自动预览，
+  // 再定位粘贴内容里的第一条可删会话（多条时取第一条）。
+  const locateFromInput = async (): Promise<void> => {
+    const currentId = sessionIdFromHref(location.href);
+    const raw = textarea.value.trim();
+
+    if (!raw || raw === location.href) {
+      if (currentId) {
+        if (!raw) textarea.value = location.href;
+        await locate(currentId);
+        return;
+      }
+      // 刚开、还没落库的会话没有 session id：退化成定位列表第一条。
+      if (state.rows.filter(row => row.status === 'ok' && row.id).length === 0) await refresh();
+      const first = state.rows.find(row => row.status === 'ok' && row.id);
+      if (first) {
+        await locate(first.id as string);
+        return;
+      }
+      setHint('当前页面不是会话页，也没有可定位的会话；粘贴链接后再点一次会自动解析');
+      return;
+    }
+
+    setHint('按输入内容自动解析并定位…');
+    await refresh();
+    const okRows = state.rows.filter(row => row.status === 'ok' && row.id);
+    if (okRows.length === 1) return; // refresh() already located the single target
+    if (okRows.length > 1) {
+      await locate(okRows[0].id as string);
+      return;
+    }
+    if (state.rows.length > 0) setHint(`未定位：${state.rows[0].detail ?? state.rows[0].code ?? '输入里没有可定位的会话'}`);
+  };
+
+  fillBtn.addEventListener('click', () => void locateFromInput());
 
   previewBtn.addEventListener('click', () => void refresh());
 
