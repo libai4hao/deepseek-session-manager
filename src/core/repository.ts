@@ -60,8 +60,13 @@ function toMeta(raw: Record<string, unknown>): SessionMeta {
 /**
  * `fetch_page` has two cursor dialects in the wild:
  *   new: ?count=N&before_seq_id=<seq>, response carries next_cursor / has_more
- *   old: ?lte_cursor.updated_at=<ts>
+ *   old: ?lte_cursor.pinned=false&lte_cursor.updated_at=<ts> (inclusive boundary)
  * We start with `count` only, then pick a dialect from the first response.
+ *
+ * Measured 2026-11-29: the live endpoint returns only `has_more` (no `next_cursor`) and
+ * list items carry no `seq_id`, so paging always lands on the time dialect. The time
+ * dialect only advances when BOTH cursor fields are sent; `updated_at` alone replays the
+ * first page forever. Each page repeats the boundary session once, which `seen` absorbs.
  */
 export async function listSessions(
   transport: Transport,

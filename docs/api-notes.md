@@ -39,6 +39,8 @@
 
 本项目处理：首页只发 `count`，从响应里推断方言（有 `next_cursor` 走 seq，否则按 `seq_id` 最小值，再否则按 `updated_at` 最小值回退时间游标），见 `listSessions`。
 
+2026-11-29 实测（千级会话账号）：响应只有 `has_more`，没有 `next_cursor`，列表项也**没有 `seq_id`**（字段为 `id/title/title_type/model_type/pinned/updated_at`），因此实际永远走时间游标。关键一点：只发 `lte_cursor.updated_at=<ts>` 时服务端会把首页原样重放（100 条全量重叠），必须同时带 `lte_cursor.pinned=false` 才会前进；每页会重复上一页边界会话 1 条，靠 `seen` 去重。单页固定 100 条，该账号 14 页取完 1356 条，`has_more=false` 收尾。
+
 ### 3. `count` 上限
 
 未验证是否截断。代码只信 `has_more`，不信条数，并以 `seen` 去重防止翻页重复。
