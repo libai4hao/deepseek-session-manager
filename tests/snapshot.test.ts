@@ -70,4 +70,23 @@ describe('snapshot files', () => {
       ]),
     ).not.toThrow();
   });
+
+  it('keeps non-text fragments lossless instead of dropping them', () => {
+    const meta = { id: 'a', title: 'files', pinned: false, updatedAt: 1 };
+    const snapshot = buildSnapshot(meta, [
+      {
+        messageId: 1,
+        role: 'assistant',
+        insertedAt: 1,
+        fragments: [
+          { type: 'FILE', content: '', detail: { id: 'file-1', files: [{ name: 'spec.pdf' }] } },
+          { type: 'RESPONSE', content: 'done' },
+        ],
+      },
+    ]);
+
+    expect(snapshot.messages[0]).toMatchObject({ type: 'FILE', content: '', detail: { id: 'file-1' } });
+    expect(snapshot.messages[1]).toMatchObject({ type: 'RESPONSE', content: 'done' });
+    expect(validateSnapshot(snapshot).messageCount).toBe(2);
+  });
 });

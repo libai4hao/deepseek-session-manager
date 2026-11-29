@@ -31,6 +31,24 @@ describe('listSessions pagination safety', () => {
     expect(sessions.map(session => session.id)).toEqual(['a', 'b']);
   });
 
+  it('stops paging early when the wanted id is already found', async () => {
+    // Only one page is provided: touching a second page would throw 'unexpected page request'.
+    const transport = transportFor([
+      { chat_sessions: [{ id: 'a', updated_at: 3, seq_id: 3, pinned: false }], has_more: true, next_cursor: 2 },
+    ]);
+    const sessions = await listSessions(transport, { maxPages: 5, stopWhenFound: ['a'] });
+    expect(sessions.map(session => session.id)).toEqual(['a']);
+  });
+
+  it('still walks every page when a wanted id is missing', async () => {
+    const transport = transportFor([
+      { chat_sessions: [{ id: 'a', updated_at: 3, seq_id: 3, pinned: false }], has_more: true, next_cursor: 2 },
+      { chat_sessions: [{ id: 'b', updated_at: 2, seq_id: 2, pinned: false }], has_more: false },
+    ]);
+    const sessions = await listSessions(transport, { maxPages: 5, stopWhenFound: ['missing-id'] });
+    expect(sessions.map(session => session.id)).toEqual(['a', 'b']);
+  });
+
   it('refuses to loop when the server keeps returning the same page', async () => {
     const page = { chat_sessions: [{ id: 'a', updated_at: 3, seq_id: 3, pinned: false }], has_more: true, next_cursor: 3 };
     const transport = transportFor([page, page, page]);
@@ -155,6 +173,30 @@ describe('getMessages validation', () => {
     for (const message of invalid) {
       await expect(getMessages(transportFor([{ chat_messages: [message] }]), 'session-1')).rejects.toThrow();
     }
+  });
+
+  it('accepts non-text fragments that carry no content field', async () => {
+    const transport = transportFor([
+      {
+        chat_messages: [
+          {
+            message_id: 1,
+            role: 'assistant',
+            inserted_at: 1,
+            fragments: [
+              { id: 'file-1', type: 'FILE', files: [{ name: 'spec.pdf' }] },
+              { type: 'RESPONSE', content: 'hi' },
+            ],
+          },
+        ],
+      },
+    ]);
+
+    const messages = await getMessages(transport, 'session-1');
+
+    expect(messages[0].fragments[0]).toMatchObject({ type: 'FILE', content: '' });
+    expect(messages[0].fragments[0].detail).toMatchObject({ id: 'file-1' });
+    expect(messages[0].fragments[1].content).toBe('hi');
   });
 
   it('rejects a nonzero business code', async () => {

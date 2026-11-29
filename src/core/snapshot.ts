@@ -6,6 +6,8 @@ export interface SnapshotMessage {
   insertedAt: number;
   type: string;
   content: string;
+  /** Payload of non-text fragments (files, thinking metadata…) kept for lossless backup. */
+  detail?: Record<string, unknown>;
 }
 
 export interface Snapshot {
@@ -88,6 +90,7 @@ export function buildSnapshot(
       insertedAt: message.insertedAt,
       type: fragment.type,
       content: fragment.content,
+      ...(fragment.detail ? { detail: fragment.detail } : {}),
     })),
   );
 

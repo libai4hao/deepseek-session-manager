@@ -14,11 +14,13 @@
 | 用途 | 请求 | 关键参数 | 返回（`data.biz_data`） |
 |---|---|---|---|
 | 会话列表 | `GET /chat_session/fetch_page` | `count` / `before_seq_id` 或 `lte_cursor.updated_at` | `chat_sessions[{id,title,pinned,seq_id,updated_at,model_type}]`、`has_more`、`next_cursor` |
-| 会话消息 | `GET /chat/history_messages` | `chat_session_id`、`cache_version=4` | `chat_messages[{message_id,role,inserted_at,fragments[{type,content}]}]` |
+| 会话消息 | `GET /chat/history_messages` | `chat_session_id`、`cache_version=4` | `chat_messages[{message_id,role,inserted_at,fragments[...]}]`；片段有三类：`RESPONSE`/`THINK` 带字符串 `content`，`FILE` 只有 `{id,type,files}`、**没有 `content` 字段** |
 | 删除会话 | `POST /chat_session/delete` | `{chat_session_id}` 或 `{chat_session_ids:[...]}` | 空业务体 |
 | 当前账号 | `GET /users/current` | — | 账号信息（字段未文档化，代码容错取 `id/user_id/uid/email`） |
 
 响应外层统一为：
+
+> 快照字段注意：`FILE` 片段没有 `content`（2026-11-29 实测）。早期按 `fragments.content` 必填校验，带附件的会话会在快照阶段报「fragments.content 无效」并中止，删除请求根本发不出去。现在无 `content` 的片段记 `content: ''`，其余原始字段（`id`/`files`…）进 `detail`，快照仍为 `dsx.snapshot.v1`。
 
 ```json
 { "code": 0, "msg": "", "data": { "biz_code": 0, "biz_msg": "", "biz_data": { ... } } }

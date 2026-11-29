@@ -131,12 +131,13 @@
 - 游标与上一次相同且本页没有任何新增会话 → 抛“游标未推进”，防止服务端重复返回同一页时空转到触顶。时间游标是**闭区间**，下一页会重复上一页最后一条，这种重复靠 `seen` 去重，不视为未推进；
 - 已声明但非法的 `next_cursor` / `seq_id` / `updated_at` → 直接抛错，不静默回退到另一套游标方言；
 - 旧接口的时间游标**必须**带上 `lte_cursor.pinned=false`（2026-11-29 线上实测）：只发 `lte_cursor.updated_at` 时服务端会原样重放首页，翻页永远不前进；两段都带才真正往更早的会话走。代价是置顶会话可能不在列表里——`guardLink` 因此只会判成“不在你的会话列表”而拒绝，仍属 fail-closed，不会误删置顶会话。
+- 预览允许 `stopWhenFound` 提前收尾：粘贴的每个链接都已在已读页里出现时停止翻页（常见情况 14 页→1 页）；缺任何一个链接都会走完整列表，所以“不在列表”仍基于全量数据。删除路径的复核与删后验证不使用这个捷径。
 
 ## 请求超时
 
 `createFetchTransport` 支持 `timeoutMs`（CLI 用 `--timeout` 配置，默认 30s）：每次请求挂 `AbortController`，超时即 abort 并在 `finally` 清理定时器。执行器把超时记为 `TIMEOUT: ...`，与普通网络错误区分，避免"连接挂死"被当成可无限重试。
 
-响应解析同样失败关闭：非 JSON、空正文或缺少数值 `code` 都不会被补成 `code: 0`；非 JSON 响应仍保留 HTTP 状态，因此 401 会中止队列、403 仍走冷却重试。会话 id、布尔 `pinned`、数值 `updated_at`、已声明的 `seq_id` 以及消息的 `message_id`、`role`、`inserted_at` 和 fragment 字段都必须符合类型；不再把非法值静默补成 `0`、`UNKNOWN`、空字符串或 `pinned=false`。`chat_messages` 与 `fragments` 必须明确为数组，避免把网关页面或改版响应当成成功删除/空快照。
+响应解析同样失败关闭：非 JSON、空正文或缺少数值 `code` 都不会被补成 `code: 0`；非 JSON 响应仍保留 HTTP 状态，因此 401 会中止队列、403 仍走冷却重试。会话 id、布尔 `pinned`、数值 `updated_at`、已声明的 `seq_id` 以及消息的 `message_id`、`role`、`inserted_at` 和 fragment 的 `type` 都必须符合类型；`content` 只在存在时必须是字符串（`FILE` 片段没有 `content`，其原始字段落进 `detail`，见 `docs/api-notes.md`）；不再把非法值静默补成 `0`、`UNKNOWN`、空字符串或 `pinned=false`。`chat_messages` 与 `fragments` 必须明确为数组，避免把网关页面或改版响应当成成功删除/空快照。
 
 ## MV3 打包
 

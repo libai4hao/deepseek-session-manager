@@ -19,6 +19,11 @@ export interface SessionMeta {
 export interface ChatFragment {
   type: string;
   content: string;
+  /**
+   * Non-text fragments (FILE/THINK/…) carry no `content` field, only their own payload.
+   * Keep it so a snapshot is still a usable backup of those turns.
+   */
+  detail?: Record<string, unknown>;
 }
 
 export interface ChatMessage {

@@ -70,7 +70,20 @@ function toMeta(raw: Record<string, unknown>): SessionMeta {
  */
 export async function listSessions(
   transport: Transport,
-  options: { pageSize?: number; maxPages?: number } = {},
+  options: {
+    pageSize?: number;
+    maxPages?: number;
+    /** Live progress for the panel: page number (1-based) and sessions collected so far. */
+    onPage?: (page: number, collected: number) => void;
+    /**
+     * Preview only: stop paging once every listed id has been seen. A missing id still
+     * forces a full scan (that is what "不在列表" means), so this only cuts short the
+     * the common "link to a recent session" case — 14 pages → 1.
+     */
+    stopWhenFound?: readonly string[];
+    /** Called when stopWhenFound cut the walk short, so the UI can say so. */
+    onEarlyStop?: () => void;
+  } = {},
 ): Promise<SessionMeta[]> {
   const pageSize = options.pageSize ?? DEFAULT_PAGE_SIZE;
   const maxPages = options.maxPages ?? DEFAULT_MAX_PAGES;
@@ -83,6 +96,7 @@ export async function listSessions(
   if (!Number.isSafeInteger(pageSize) || pageSize < 1) throw new Error('pageSize 必须为正整数');
   if (!Number.isSafeInteger(maxPages) || maxPages < 1) throw new Error('maxPages 必须为正整数');
   let completed = false;
+  let satisfied = false;
   for (let page = 0; page < maxPages; page += 1) {
     let path = `/api/v0/chat_session/fetch_page?count=${pageSize}`;
     if (cursor !== null && mode !== null) {
@@ -118,6 +132,18 @@ export async function listSessions(
         sessionsOut.push(meta);
         added += 1;
       }
+    }
+    options.onPage?.(page + 1, sessionsOut.length);
+
+    // Preview shortcut: every wanted id is already found, so later pages cannot change
+    // the verdict for those links. The delete path never sets stopWhenFound.
+    if (
+      options.stopWhenFound?.length &&
+      options.stopWhenFound.every(id => seen.has(id))
+    ) {
+      satisfied = true;
+      options.onEarlyStop?.();
+      break;
     }
 
     if (typeof biz['has_more'] !== 'boolean') {
@@ -167,7 +193,7 @@ export async function listSessions(
     cursor = candidate;
   }
 
-  if (!completed) {
+  if (!completed && !satisfied) {
     throw new Error(`会话分页达到最大页数 ${maxPages}，仍无法确认列表完整；已拒绝返回部分结果`);
   }
   return sessionsOut;
@@ -178,10 +204,26 @@ function toMessage(raw: Record<string, unknown>): ChatMessage {
     throw new Error('会话消息 fragments 结构无效；拒绝生成不完整快照');
   }
 
-  const fragments = (raw['fragments'] as Array<Record<string, unknown>>).map(fragment => ({
-    type: requiredString(fragment['type'], 'fragments.type'),
-    content: requiredString(fragment['content'], 'fragments.content', true),
-  }));
+  const fragments = (raw['fragments'] as Array<Record<string, unknown>>).map(fragment => {
+    const type = requiredString(fragment['type'], 'fragments.type');
+    const content = fragment['content'];
+
+    if (content !== undefined && content !== null && typeof content !== 'string') {
+      throw new Error('会话消息字段 fragments.content 无效；拒绝生成不完整快照');
+    }
+
+    // Measured 2026-11-29: FILE fragments are `{id, type, files}` with no `content` at all.
+    // Keeping the rest of the payload under `detail` makes the backup lossless.
+    const detail = Object.fromEntries(
+      Object.entries(fragment).filter(([key]) => key !== 'type' && key !== 'content'),
+    );
+
+    return {
+      type,
+      content: typeof content === 'string' ? content : '',
+      ...(Object.keys(detail).length > 0 ? { detail } : {}),
+    };
+  });
 
   return {
     messageId: requiredNum(raw['message_id'], 'message_id'),

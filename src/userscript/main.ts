@@ -282,14 +282,29 @@ function mountPanel(): void {
     applyBtn.disabled = true;
     setHint('读取会话列表…');
 
+    // Empty box means "the session I am looking at", the same rule the delete button uses.
+    if (textarea.value.trim() === '' && sessionIdFromHref(location.href)) {
+      textarea.value = location.href;
+    }
+
     try {
       const transport = makeTransport(token);
-      state.sessions = await listSessions(transport);
+      const links: ParsedLink[] = dedupeLinks(parseLinks(splitLines(textarea.value)));
+      const wanted = links.map(link => link.id).filter((id): id is string => Boolean(id));
+      let earlyStop = false;
+      // Preview stops as soon as every pasted link is matched; a link that is missing
+      // still walks the whole list, because that is what turns into "不在列表".
+      state.sessions = await listSessions(transport, {
+        onPage: (page, collected) => setHint(`读取会话列表… 第 ${page} 页 / ${collected} 条`),
+        stopWhenFound: wanted,
+        onEarlyStop: () => {
+          earlyStop = true;
+        },
+      });
       state.index = buildIndex(state.sessions);
       state.previewToken = token;
       state.previewInput = textarea.value;
 
-      const links: ParsedLink[] = dedupeLinks(parseLinks(splitLines(textarea.value)));
       state.rows = links.map(link => {
         const outcome = guardLink(link, state.index, { protectPinned: true });
         if (outcome.ok && outcome.meta) {
@@ -326,7 +341,11 @@ function mountPanel(): void {
         suffix = located.found ? '，已定位到侧栏' : '，侧栏未加载该条';
       }
 
-      setHint(`${state.sessions.length} 条会话可用，本次可删 ${okCount} 条${suffix}`);
+      setHint(
+        earlyStop
+          ? `读到 ${state.sessions.length} 条即命中全部目标（未继续翻老会话），本次可删 ${okCount} 条${suffix}`
+          : `${state.sessions.length} 条会话已读，本次可删 ${okCount} 条${suffix}`,
+      );
     } catch (error) {
       setHint(`失败：${(error as Error).message}`);
     } finally {
@@ -376,14 +395,25 @@ function mountPanel(): void {
   applyBtn.addEventListener('click', () => {
     if (deleting) return;
     void (async () => {
-      const targets = state.rows.filter(row => row.status === 'ok' && row.id);
-      if (targets.length === 0) {
-        setHint('没有可删条目，先解析预览');
+      if (dryBox.checked) {
+        const pending = state.rows.filter(row => row.status === 'ok' && row.id).length;
+        setHint(`预演中，未真删${pending ? `（待删 ${pending} 条）` : ''}；取消勾选「仅预演（不删除）」才会删`);
         return;
       }
-      if (dryBox.checked) {
-        setHint(`预演中，未真删（待删 ${targets.length} 条）；取消勾选「仅预演（不删除）」才会删`);
-        return;
+
+      let targets = state.rows.filter(row => row.status === 'ok' && row.id);
+      if (targets.length === 0) {
+        // 直接点删除也要能用：输入框空就先用当前会话页的链接，再走同一套解析与闸门。
+        if (textarea.value.trim() === '' && sessionIdFromHref(location.href)) {
+          textarea.value = location.href;
+        }
+        setHint('按当前会话或输入链接自动解析…');
+        await refresh();
+        targets = state.rows.filter(row => row.status === 'ok' && row.id);
+        if (targets.length === 0) {
+          setHint('没有可删条目：粘贴会话链接，或停在目标会话页再点「执行删除」');
+          return;
+        }
       }
 
       if (exceedsBatchLimit(targets.length)) {
@@ -416,14 +446,14 @@ function mountPanel(): void {
       previewBtn.disabled = true;
 
       try {
-        let freshSessions: SessionMeta[];
-        try {
-          freshSessions = await listSessions(makeTransport(token));
-        } catch (error) {
-          setHint(`删除前重新校验失败，已中止：${(error as Error).message}`);
+        // The listing from refresh() is still the one the preview was built on
+        // (previewToken/previewInput matched above), so reuse it instead of paying
+        // another 14-page walk; the queue re-lists once right before DELETE.
+        if (state.sessions.length === 0) {
+          setHint('会话列表为空，已中止；请重新解析预览');
           return;
         }
-        const freshIndex = buildIndex(freshSessions);
+        const freshIndex = state.index;
         for (const target of targets) {
           const link = parseLinks([target.link])[0];
           const outcome = link ? guardLink(link, freshIndex, { protectPinned: true }) : undefined;
@@ -432,8 +462,6 @@ function mountPanel(): void {
             return;
           }
         }
-        state.sessions = freshSessions;
-        state.index = freshIndex;
 
         try {
           setHint('生成快照…');
@@ -456,23 +484,33 @@ function mountPanel(): void {
           const ids = targets.map(row => row.id as string);
 
           setHint('开始删除…');
+          // One fresh listing for the whole queue: per-item re-listing tripled the wait
+          // (14 pages × 100 for this account) without adding a real gate.
+          let gateIndex: Map<string, SessionMeta> | null = null;
           const results = await runQueue(
             transport,
             ids,
             { intervalMs: 500, batchSize: 20, batchPauseMs: 10_000, retries: 2, shape: 'auto' },
             {
               beforeDelete: async id => {
-                const finalSessions = await listSessions(transport);
-                const finalIndex = buildIndex(finalSessions);
+                if (!gateIndex) {
+                  const finalSessions = await listSessions(transport, {
+                    onPage: (page, collected) => setHint(`删除前复核… 第 ${page} 页 / ${collected} 条`),
+                    // A recent target is on page 1; a missing one still forces the full walk
+                    // and then fails the gate, which is the behaviour we want.
+                    stopWhenFound: ids,
+                  });
+                  gateIndex = buildIndex(finalSessions);
+                  state.sessions = finalSessions;
+                  state.index = gateIndex;
+                }
                 const snapshot = snapshots.find(item => item.id === id)!;
                 const link = parseLinks([targets.find(row => row.id === id)!.link])[0];
-                const outcome = link ? guardLink(link, finalIndex, { protectPinned: true }) : undefined;
+                const outcome = link ? guardLink(link, gateIndex, { protectPinned: true }) : undefined;
                 const current = outcome?.ok ? outcome.meta : undefined;
                 if (!current || current.updatedAt !== snapshot.updatedAt) {
                   throw new Error(`${id.slice(0, 8)} 在快照保存后已更新或不再可删`);
                 }
-                state.sessions = finalSessions;
-                state.index = finalIndex;
               },
               onStart: (id, position, total) => setHint(`[${position + 1}/${total}] ${id.slice(0, 8)} …`),
               onResult: result => {
