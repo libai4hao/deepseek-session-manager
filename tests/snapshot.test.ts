@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 
-import { assertUsableBackups, buildSnapshot, snapshotFileName, snapshotMatchesMeta, validateSnapshot } from '../src/core/snapshot';
+import { assertUsableBackups, buildSnapshot, snapshotFileName, snapshotMatchesMeta, summarizeSnapshot, validateSnapshot } from '../src/core/snapshot';
 
 describe('snapshot files', () => {
   it('does not collide when two session ids share the same prefix', () => {
@@ -69,6 +69,23 @@ describe('snapshot files', () => {
         ]),
       ]),
     ).not.toThrow();
+  });
+
+  it('labels file-only fragments in the summary instead of printing empty text', () => {
+    const meta = { id: 'a', title: 'files', pinned: false, updatedAt: 1 };
+    const snapshot = buildSnapshot(meta, [
+      {
+        messageId: 1,
+        role: 'USER',
+        insertedAt: 1,
+        fragments: [{ type: 'FILE', content: '', detail: { files: [{ file_name: 'spec.pdf' }] } }],
+      },
+    ]);
+
+    const summary = summarizeSnapshot(snapshot);
+
+    expect(summary).toContain('首段：[附件] spec.pdf');
+    expect(summary).toContain('末段：[附件] spec.pdf');
   });
 
   it('keeps non-text fragments lossless instead of dropping them', () => {

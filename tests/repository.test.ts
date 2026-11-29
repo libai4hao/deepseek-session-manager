@@ -49,6 +49,15 @@ describe('listSessions pagination safety', () => {
     expect(sessions.map(session => session.id)).toEqual(['a', 'b']);
   });
 
+  it('does not let the preview shortcut hide a malformed page envelope', async () => {
+    // Wanted id is present, but the page never says has_more: that is still an invalid
+    // response and must not be reported as a successful preview.
+    const transport = transportFor([
+      { chat_sessions: [{ id: 'a', updated_at: 3, seq_id: 3, pinned: false }] },
+    ]);
+    await expect(listSessions(transport, { stopWhenFound: ['a'] })).rejects.toThrow(/has_more/);
+  });
+
   it('refuses to loop when the server keeps returning the same page', async () => {
     const page = { chat_sessions: [{ id: 'a', updated_at: 3, seq_id: 3, pinned: false }], has_more: true, next_cursor: 3 };
     const transport = transportFor([page, page, page]);

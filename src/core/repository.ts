@@ -135,8 +135,19 @@ export async function listSessions(
     }
     options.onPage?.(page + 1, sessionsOut.length);
 
+    // Validate the page envelope before taking the preview shortcut, so a malformed
+    // response is not silently accepted just because it happened to contain the id.
+    if (typeof biz['has_more'] !== 'boolean') {
+      throw new Error('会话分页响应缺少有效 has_more；拒绝返回不完整列表');
+    }
+    if (!biz['has_more']) {
+      completed = true;
+      break;
+    }
+
     // Preview shortcut: every wanted id is already found, so later pages cannot change
-    // the verdict for those links. The delete path never sets stopWhenFound.
+    // the verdict for those links. The delete gate uses it too (all ids present);
+    // verifyDeleted deliberately does not.
     if (
       options.stopWhenFound?.length &&
       options.stopWhenFound.every(id => seen.has(id))
@@ -146,13 +157,6 @@ export async function listSessions(
       break;
     }
 
-    if (typeof biz['has_more'] !== 'boolean') {
-      throw new Error('会话分页响应缺少有效 has_more；拒绝返回不完整列表');
-    }
-    if (!biz['has_more']) {
-      completed = true;
-      break;
-    }
     if (batch.length === 0) {
       throw new Error('会话分页返回空页但 has_more=true；拒绝返回不完整列表');
     }

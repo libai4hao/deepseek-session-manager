@@ -120,9 +120,29 @@ export function snapshotFileName(meta: SessionMeta, options: { maskTitle?: boole
   return `${date}_${slug}_${safeId}.json`;
 }
 
+/**
+ * Text for the report header. File-only fragments have no `content`, so fall back to
+ * the attached file name rather than printing an empty “首段”.
+ */
+function fragmentLabel(message: SnapshotMessage | undefined): string {
+  if (!message) return '';
+  const text = message.content.trim();
+  if (text) return text;
+
+  const files = message.detail?.['files'];
+  if (Array.isArray(files)) {
+    const names = files
+      .map(file => (file && typeof file === 'object' ? (file as Record<string, unknown>)['file_name'] : undefined))
+      .filter((name): name is string => typeof name === 'string' && name.length > 0);
+    if (names.length > 0) return `[附件] ${names.join(', ')}`;
+  }
+
+  return message.type ? `[${message.type}]` : '';
+}
+
 export function summarizeSnapshot(snapshot: Snapshot): string {
-  const first = snapshot.messages[0]?.content ?? '';
-  const last = snapshot.messages[snapshot.messages.length - 1]?.content ?? '';
+  const first = fragmentLabel(snapshot.messages[0]);
+  const last = fragmentLabel(snapshot.messages[snapshot.messages.length - 1]);
   return [
     `会话：${snapshot.title}`,
     `消息片段：${snapshot.messageCount}`,

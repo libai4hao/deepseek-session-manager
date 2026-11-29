@@ -252,8 +252,18 @@ function mountPanel(): void {
   gateSave.addEventListener('click', () => closeGate(true));
   gateCancel.addEventListener('click', () => closeGate(false));
 
-  ball.addEventListener('click', () => panel.classList.toggle('open'));
-  shadow.querySelector('.x')!.addEventListener('click', () => panel.classList.remove('open'));
+  // Closing the panel while the snapshot confirmation is pending would otherwise leave
+  // the delete flow awaiting forever with every button disabled.
+  const hidePanel = (): void => {
+    panel.classList.remove('open');
+    if (!gateBox.hidden) closeGate(false);
+  };
+
+  ball.addEventListener('click', () => {
+    if (panel.classList.contains('open')) hidePanel();
+    else panel.classList.add('open');
+  });
+  shadow.querySelector('.x')!.addEventListener('click', hidePanel);
 
   const locate = async (id?: string): Promise<void> => {
     const target = id ?? state.rows.find(row => row.status === 'ok' && row.id)?.id;
@@ -324,6 +334,10 @@ function mountPanel(): void {
   };
 
   const refresh = async (): Promise<void> => {
+    if (deleting) {
+      setHint('正在删除，请等这一批结束再刷新');
+      return;
+    }
     const token = readToken();
     if (!token) {
       setHint('未读到 userToken，请确认已登录');
@@ -341,7 +355,11 @@ function mountPanel(): void {
 
     try {
       const transport = makeTransport(token);
-      const links: ParsedLink[] = dedupeLinks(parseLinks(splitLines(textarea.value)));
+      // Capture the box once: parsing it again after the await would let an edit made
+      // during loading produce rows for the old text but a previewInput for the new one,
+      // which silently defeats the "输入已变化" check in apply.
+      const inputSnapshot = textarea.value;
+      const links: ParsedLink[] = dedupeLinks(parseLinks(splitLines(inputSnapshot)));
       const wanted = links.map(link => link.id).filter((id): id is string => Boolean(id));
       let earlyStop = false;
       // Preview stops as soon as every pasted link is matched; a link that is missing
@@ -355,7 +373,7 @@ function mountPanel(): void {
       });
       state.index = buildIndex(state.sessions);
       state.previewToken = token;
-      state.previewInput = textarea.value;
+      state.previewInput = inputSnapshot;
 
       state.rows = links.map(link => {
         const outcome = guardLink(link, state.index, { protectPinned: true });
@@ -496,6 +514,7 @@ function mountPanel(): void {
       deleting = true;
       applyBtn.disabled = true;
       previewBtn.disabled = true;
+      fillBtn.disabled = true;
 
       try {
         // The listing from refresh() is still the one the preview was built on
@@ -628,6 +647,7 @@ function mountPanel(): void {
         syncApplyLabel();
         applyBtn.disabled = false;
         previewBtn.disabled = false;
+        fillBtn.disabled = false;
       }
     })();
   });
