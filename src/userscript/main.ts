@@ -14,6 +14,9 @@ import { execResultToAudit, toAuditLine, type AuditEvent } from '../core/audit';
 const HOST_ID = 'dsx-host';
 const AUDIT_KEY = 'dsx:audit:v1';
 const AUDIT_CAP = 200;
+// Opt-in: skip the snapshot download and its SAVED confirmation. Off by default because
+// the snapshot is the only way back once a session is deleted.
+const SKIP_SNAPSHOT_KEY = 'dsx:skip-snapshot:v1';
 
 interface Row {
   link: string;
@@ -134,6 +137,7 @@ function mountPanel(): void {
       button.danger { background: #dc2626; border-color: #dc2626; color: #fff; }
       button.danger:hover { background: #b91c1c; }
       .dry { display: flex; align-items: center; gap: 4px; font-size: 12px; color: #374151; }
+      .dry.warn { color: #b45309; }
       .rows { max-height: 34vh; overflow: auto; border-top: 1px solid #f3f4f6; }
       .row { display: grid; grid-template-columns: 44px 1fr 74px; gap: 6px; padding: 7px 12px; border-bottom: 1px solid #f9fafb;
              align-items: center; }
@@ -160,6 +164,7 @@ function mountPanel(): void {
           <button id="fill">定位当前会话</button>
           <button id="preview">解析并预览</button>
           <label class="dry"><input type="checkbox" id="dry" checked>仅预演（不删除）</label>
+          <label class="dry warn" title="开启后跳过快照下载与 SAVED 确认：删除不可恢复，没有备份"><input type="checkbox" id="noshot">不下载快照</label>
         </div>
         <div class="rows"><div class="empty">粘贴链接后点「解析并预览」。</div></div>
         <div class="foot">
@@ -178,6 +183,7 @@ function mountPanel(): void {
   const rowsBox = shadow.querySelector<HTMLDivElement>('.rows')!;
   const hint = shadow.querySelector<HTMLSpanElement>('.hint')!;
   const dryBox = shadow.querySelector<HTMLInputElement>('#dry')!;
+  const skipBox = shadow.querySelector<HTMLInputElement>('#noshot')!;
   const applyBtn = shadow.querySelector<HTMLButtonElement>('#apply')!;
   const previewBtn = shadow.querySelector<HTMLButtonElement>('#preview')!;
   const auditBtn = shadow.querySelector<HTMLButtonElement>('#audit')!;
@@ -191,9 +197,17 @@ function mountPanel(): void {
     applyBtn.classList.toggle('danger', !dryBox.checked);
     applyBtn.title = dryBox.checked
       ? '当前是预演：点击只做提示，不会调用删除接口'
-      : '真正删除：先确认，再快照，再复核';
+      : skipBox.checked
+        ? '真正删除：先确认，跳过快照（配置已开），再复核'
+        : '真正删除：先确认，再快照，再复核';
   };
   dryBox.addEventListener('change', syncApplyLabel);
+  // Remembered across pages/reloads: this is a stated preference, not a per-delete choice.
+  skipBox.checked = localStorage.getItem(SKIP_SNAPSHOT_KEY) === '1';
+  skipBox.addEventListener('change', () => {
+    localStorage.setItem(SKIP_SNAPSHOT_KEY, skipBox.checked ? '1' : '0');
+    syncApplyLabel();
+  });
   syncApplyLabel();
 
   const setHint = (text: string): void => {
@@ -464,24 +478,33 @@ function mountPanel(): void {
         }
 
         try {
-          setHint('生成快照…');
           const transport = makeTransport(token);
-          const snapshots: Snapshot[] = [];
 
-          for (const row of targets) {
-            const meta = state.index.get(row.id!);
-            if (!meta) throw new Error(`${row.id?.slice(0, 8) ?? '目标'} 已不在最新会话列表中`);
-            const messages = await getMessages(transport, meta.id);
-            snapshots.push(buildSnapshot(meta, messages));
-          }
-          assertUsableBackups(snapshots);
-          download(`dsx-snapshots-${stamp()}.json`, JSON.stringify(snapshots, null, 2));
-          if (prompt('已触发快照下载。请确认文件已成功保存后输入 SAVED；未保存或下载失败请输入其他内容取消：') !== 'SAVED') {
-            setHint('未确认快照保存成功，已取消删除');
-            return;
+          if (skipBox.checked) {
+            // Opt-in shortcut: no snapshot download, hence no SAVED gate either. The
+            // confirm (and DELETE for >5) still ran above.
+            setHint('配置已开启「不下载快照」，直接进入删除…');
+          } else {
+            setHint('生成快照…');
+            const snapshots: Snapshot[] = [];
+
+            for (const row of targets) {
+              const meta = state.index.get(row.id!);
+              if (!meta) throw new Error(`${row.id?.slice(0, 8) ?? '目标'} 已不在最新会话列表中`);
+              const messages = await getMessages(transport, meta.id);
+              snapshots.push(buildSnapshot(meta, messages));
+            }
+            assertUsableBackups(snapshots);
+            download(`dsx-snapshots-${stamp()}.json`, JSON.stringify(snapshots, null, 2));
+            if (prompt('已触发快照下载。请确认文件已成功保存后输入 SAVED；未保存或下载失败请输入其他内容取消：') !== 'SAVED') {
+              setHint('未确认快照保存成功，已取消删除');
+              return;
+            }
           }
 
           const ids = targets.map(row => row.id as string);
+          // Works with or without a snapshot: this is the updatedAt the user saw and confirmed.
+          const expectedUpdatedAt = new Map(targets.map(row => [row.id as string, row.updatedAt]));
 
           setHint('开始删除…');
           // One fresh listing for the whole queue: per-item re-listing tripled the wait
@@ -504,12 +527,12 @@ function mountPanel(): void {
                   state.sessions = finalSessions;
                   state.index = gateIndex;
                 }
-                const snapshot = snapshots.find(item => item.id === id)!;
+                const expected = expectedUpdatedAt.get(id);
                 const link = parseLinks([targets.find(row => row.id === id)!.link])[0];
                 const outcome = link ? guardLink(link, gateIndex, { protectPinned: true }) : undefined;
                 const current = outcome?.ok ? outcome.meta : undefined;
-                if (!current || current.updatedAt !== snapshot.updatedAt) {
-                  throw new Error(`${id.slice(0, 8)} 在快照保存后已更新或不再可删`);
+                if (!current || current.updatedAt !== expected) {
+                  throw new Error(`${id.slice(0, 8)} 在确认后已更新或不再可删`);
                 }
               },
               onStart: (id, position, total) => setHint(`[${position + 1}/${total}] ${id.slice(0, 8)} …`),
@@ -554,7 +577,7 @@ function mountPanel(): void {
               setHint('会话列表刷新失败，不影响已完成的删除复核');
             }
           }
-          setHint(`完成：已验证删除 ${reconciled.filter(r => r.status === 'deleted').length} 条，仍在列表 ${still} 条${verify ? '' : '（复核失败）'}`);
+          setHint(`完成：已验证删除 ${reconciled.filter(r => r.status === 'deleted').length} 条，仍在列表 ${still} 条${verify ? '' : '（复核失败）'}${skipBox.checked ? '（未备份快照）' : ''}`);
         } catch (error) {
           setHint(`执行异常中止：${(error as Error).message}`);
         }
