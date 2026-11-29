@@ -1,5 +1,6 @@
-import type { GuardCode, ParsedLink, SessionMeta } from './types';
+import type { GuardCode, ParsedLink, SessionMeta, Transport } from './types';
 import { guardLink } from './guard';
+import { listSessions } from './repository';
 
 export type ClassifiedAction = 'delete' | 'reject' | 'skip';
 
@@ -58,4 +59,30 @@ export function classifyLinks(
       detail: outcome.detail,
     };
   });
+}
+
+export async function buildDeleteGate(
+  transport: Transport,
+  ids: readonly string[],
+  onPage?: (page: number, collected: number) => void,
+): Promise<SessionMeta[]> {
+  return listSessions(transport, { onPage, stopWhenFound: ids });
+}
+
+export function assertDeletable(
+  id: string,
+  gateIndex: Map<string, SessionMeta>,
+  expectedUpdatedAt: number,
+  options: { protectPinned: boolean },
+): void {
+  const meta = gateIndex.get(id);
+  if (!meta) {
+    throw new Error(`${id} 已不存在或不再允许删除`);
+  }
+  if (options.protectPinned && meta.pinned) {
+    throw new Error(`${id} 置顶会话受保护`);
+  }
+  if (meta.updatedAt !== expectedUpdatedAt) {
+    throw new Error(`${id} 在确认后已更新`);
+  }
 }
