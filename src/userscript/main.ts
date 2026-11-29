@@ -145,7 +145,9 @@ function mountPanel(): void {
       .row .sub { font-size: 11px; color: #9ca3af; }
       .empty { padding: 14px 12px; color: #9ca3af; font-size: 12px; }
       .foot { display: flex; gap: 8px; align-items: center; padding: 8px 12px; border-top: 1px solid #f3f4f6; background: #fafafa; }
-      .hint { flex: 1; font-size: 11px; color: #6b7280; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+      .hint { flex: 1; font-size: 11px; color: #6b7280; overflow: hidden; line-height: 1.35;
+              max-height: 44px; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical;
+              word-break: break-word; }
     </style>
     <div class="wrap">
       <div class="ball">DSX</div>
@@ -156,7 +158,7 @@ function mountPanel(): void {
           <button id="fill">定位当前会话</button>
           <button id="preview">解析并预览</button>
           <button id="locate">定位侧栏</button>
-          <label class="dry"><input type="checkbox" id="dry" checked>仅预演</label>
+          <label class="dry"><input type="checkbox" id="dry" checked>仅预演（不删除）</label>
         </div>
         <div class="rows"><div class="empty">粘贴链接后点「解析并预览」。</div></div>
         <div class="foot">
@@ -181,6 +183,18 @@ function mountPanel(): void {
   const fillBtn = shadow.querySelector<HTMLButtonElement>('#fill')!;
   const locateBtn = shadow.querySelector<HTMLButtonElement>('#locate')!;
   let deleting = false;
+
+  // The red button must not look live while dry-run is on: that silent no-op read as a
+  // dead button in testing (2026-11-29), because the only feedback was one clipped line.
+  const syncApplyLabel = (): void => {
+    applyBtn.textContent = dryBox.checked ? '预演（不会删除）' : '执行删除';
+    applyBtn.classList.toggle('danger', !dryBox.checked);
+    applyBtn.title = dryBox.checked
+      ? '当前是预演：点击只做提示，不会调用删除接口'
+      : '真正删除：先确认，再快照，再复核';
+  };
+  dryBox.addEventListener('change', syncApplyLabel);
+  syncApplyLabel();
 
   const setHint = (text: string): void => {
     hint.textContent = text;
@@ -340,7 +354,7 @@ function mountPanel(): void {
         return;
       }
       if (dryBox.checked) {
-        setHint('预演模式：未调用删除接口');
+        setHint(`预演中，未真删（待删 ${targets.length} 条）；取消勾选「仅预演（不删除）」才会删`);
         return;
       }
 
@@ -354,7 +368,10 @@ function mountPanel(): void {
           ? prompt(`将删除 ${targets.length} 条会话，不可恢复。输入 DELETE 确认：`) === 'DELETE'
           : confirm(`删除 ${targets.length} 条会话？删除后不可恢复。`);
 
-      if (!confirmed) return;
+      if (!confirmed) {
+        setHint('已取消；若没看到确认框，说明浏览器拦截了本站对话框，放行后再点一次');
+        return;
+      }
 
       const token = readToken();
       if (!token) {
@@ -478,6 +495,7 @@ function mountPanel(): void {
       } finally {
         deleting = false;
         dryBox.checked = true;
+        syncApplyLabel();
         applyBtn.disabled = false;
         previewBtn.disabled = false;
       }
