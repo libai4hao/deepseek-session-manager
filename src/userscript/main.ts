@@ -2,10 +2,10 @@ import { tokenFromUserToken } from '../core/auth';
 import { authHeaders } from '../core/http';
 import { createFetchTransport } from '../core/transport';
 import { dedupeLinks, parseLinks, splitLines } from '../core/parser';
-import { buildIndex, guardLink } from '../core/guard';
-import { getMessages, listSessions, verifyDeleted } from '../core/repository';
-import { reconcileDeletedResults, runQueue } from '../core/executor';
-import { buildSnapshot, assertUsableBackups, type Snapshot } from '../core/snapshot';
+import { buildIndex } from '../core/guard';
+import { listSessions } from '../core/repository';
+import { runQueue } from '../core/executor';
+import { assertDeletable, buildDeleteGate, captureSnapshots, classifyLinks, verifyAndReconcile } from '../core/flow';
 import { HARD_BATCH_LIMIT, exceedsBatchLimit } from '../core/batch';
 import { locateSession, sessionIdFromHref } from './sidebar';
 import type { ExecResult, ParsedLink, SessionMeta, Transport } from '../core/types';
@@ -18,8 +18,9 @@ declare const __DSX_VERSION__: string;
 const VERSION = typeof __DSX_VERSION__ === 'string' ? __DSX_VERSION__ : 'dev';
 const AUDIT_KEY = 'dsx:audit:v1';
 const AUDIT_CAP = 200;
-// Opt-in: skip the snapshot download and its SAVED confirmation. Off by default because
-// the snapshot is the only way back once a session is deleted.
+// Skip snapshot download and its SAVED confirmation by default: deleting is the primary
+// job, and DeepSeek's own page already guards against accidental clicks. Storing '0' opts
+// back into the snapshot (a stated preference remembered across reloads).
 const SKIP_SNAPSHOT_KEY = 'dsx:skip-snapshot:v1';
 
 interface Row {
@@ -171,8 +172,8 @@ function mountPanel(): void {
         <div class="bar">
           <button id="fill">定位当前会话</button>
           <button id="preview">解析并预览</button>
-          <label class="dry"><input type="checkbox" id="dry" checked>仅预演（不删除）</label>
-          <label class="dry warn" title="开启后跳过快照下载与 SAVED 确认：删除不可恢复，没有备份"><input type="checkbox" id="noshot">不下载快照</label>
+          <label class="dry"><input type="checkbox" id="dry">仅预演（不删除）</label>
+          <label class="dry warn" title="默认开启：不下载快照，删除不可恢复。取消勾选则在删除前先下载快照备份"><input type="checkbox" id="noshot">不下载快照</label>
         </div>
         <div class="rows"><div class="empty">粘贴链接后点「解析并预览」。</div></div>
         <div class="gatebox" hidden>
@@ -210,12 +211,13 @@ function mountPanel(): void {
     applyBtn.title = dryBox.checked
       ? '当前是预演：点击只做提示，不会调用删除接口'
       : skipBox.checked
-        ? '真正删除：先确认，跳过快照（配置已开），再复核'
-        : '真正删除：先确认，再快照，再复核';
+        ? '真正删除：跳过快照（配置已开），删除后复核并刷新页面'
+        : '真正删除：先快照，再删除，删除后复核并刷新页面';
   };
   dryBox.addEventListener('change', syncApplyLabel);
   // Remembered across pages/reloads: this is a stated preference, not a per-delete choice.
-  skipBox.checked = localStorage.getItem(SKIP_SNAPSHOT_KEY) === '1';
+  // Default ON (skip snapshot); only a stored '0' re-enables the snapshot + SAVED gate.
+  skipBox.checked = localStorage.getItem(SKIP_SNAPSHOT_KEY) !== '0';
   skipBox.addEventListener('change', () => {
     localStorage.setItem(SKIP_SNAPSHOT_KEY, skipBox.checked ? '1' : '0');
     syncApplyLabel();
@@ -375,26 +377,25 @@ function mountPanel(): void {
       state.previewToken = token;
       state.previewInput = inputSnapshot;
 
-      state.rows = links.map(link => {
-        const outcome = guardLink(link, state.index, { protectPinned: true });
-        if (outcome.ok && outcome.meta) {
+      state.rows = classifyLinks(links, state.index, { protectPinned: true }).map(item => {
+        if (item.action === 'delete' && item.id) {
           return {
-            link: link.raw,
-            id: outcome.meta.id,
-            title: outcome.meta.title,
-            updatedAt: outcome.meta.updatedAt,
-            pinned: outcome.meta.pinned,
-            status: 'ok',
-            detail: '归属校验通过',
+            link: item.link.raw,
+            id: item.id,
+            title: item.title ?? '',
+            updatedAt: item.updatedAt,
+            pinned: item.pinned,
+            status: 'ok' as const,
+            detail: item.detail ?? '归属校验通过',
           };
         }
         return {
-          link: link.raw,
-          id: link.id,
-          title: link.id ?? link.raw.slice(0, 40),
-          status: 'reject',
-          code: outcome.code,
-          detail: outcome.detail,
+          link: item.link.raw,
+          id: item.id,
+          title: item.id ?? item.link.raw.slice(0, 40),
+          status: 'reject' as const,
+          code: item.code,
+          detail: item.detail,
         };
       });
 
@@ -491,16 +492,6 @@ function mountPanel(): void {
         return;
       }
 
-      const confirmed =
-        targets.length > 5
-          ? prompt(`将删除 ${targets.length} 条会话，不可恢复。输入 DELETE 确认：`) === 'DELETE'
-          : confirm(`删除 ${targets.length} 条会话？删除后不可恢复。`);
-
-      if (!confirmed) {
-        setHint('已取消；若没看到确认框，说明浏览器拦截了本站对话框，放行后再点一次');
-        return;
-      }
-
       const token = readToken();
       if (!token) {
         setHint('未读到 userToken');
@@ -524,34 +515,19 @@ function mountPanel(): void {
           setHint('会话列表为空，已中止；请重新解析预览');
           return;
         }
-        const freshIndex = state.index;
-        for (const target of targets) {
-          const link = parseLinks([target.link])[0];
-          const outcome = link ? guardLink(link, freshIndex, { protectPinned: true }) : undefined;
-          if (!outcome?.ok || !outcome.meta || outcome.meta.id !== target.id || outcome.meta.pinned) {
-            setHint(`删除前校验失败：${target.id?.slice(0, 8) ?? '目标'} 已不存在、归属变化或已置顶；请重新预览`);
-            return;
-          }
-        }
 
         try {
           const transport = makeTransport(token);
 
           if (skipBox.checked) {
-            // Opt-in shortcut: no snapshot download, hence no SAVED gate either. The
-            // confirm (and DELETE for >5) still ran above.
-            setHint('配置已开启「不下载快照」，直接进入删除…');
+            // Default: no snapshot download, hence no SAVED gate either.
+            setHint('已开启「不下载快照」，直接进入删除…');
           } else {
             setHint('生成快照…');
-            const snapshots: Snapshot[] = [];
-
-            for (const row of targets) {
-              const meta = state.index.get(row.id!);
-              if (!meta) throw new Error(`${row.id?.slice(0, 8) ?? '目标'} 已不在最新会话列表中`);
-              const messages = await getMessages(transport, meta.id);
-              snapshots.push(buildSnapshot(meta, messages));
-            }
-            assertUsableBackups(snapshots);
+            const metas = targets
+              .map(row => state.index.get(row.id!))
+              .filter((meta): meta is SessionMeta => Boolean(meta));
+            const snapshots = await captureSnapshots(transport, metas);
             const snapName = `dsx-snapshots-${stamp()}.json`;
             download(snapName, JSON.stringify(snapshots, null, 2));
             setHint(`快照下载已触发：${snapName}；确认已保存后点面板里的「已保存，继续删除」`);
@@ -576,23 +552,14 @@ function mountPanel(): void {
             {
               beforeDelete: async id => {
                 if (!gateIndex) {
-                  const finalSessions = await listSessions(transport, {
-                    onPage: (page, collected) => setHint(`删除前复核… 第 ${page} 页 / ${collected} 条`),
-                    // A recent target is on page 1; a missing one still forces the full walk
-                    // and then fails the gate, which is the behaviour we want.
-                    stopWhenFound: ids,
-                  });
+                  const finalSessions = await buildDeleteGate(transport, ids, (page, collected) =>
+                    setHint(`删除前复核… 第 ${page} 页 / ${collected} 条`),
+                  );
                   gateIndex = buildIndex(finalSessions);
                   state.sessions = finalSessions;
                   state.index = gateIndex;
                 }
-                const expected = expectedUpdatedAt.get(id);
-                const link = parseLinks([targets.find(row => row.id === id)!.link])[0];
-                const outcome = link ? guardLink(link, gateIndex, { protectPinned: true }) : undefined;
-                const current = outcome?.ok ? outcome.meta : undefined;
-                if (!current || current.updatedAt !== expected) {
-                  throw new Error(`${id.slice(0, 8)} 在确认后已更新或不再可删`);
-                }
+                assertDeletable(id, gateIndex, expectedUpdatedAt.get(id)!, { protectPinned: true });
               },
               onStart: (id, position, total) => setHint(`[${position + 1}/${total}] ${id.slice(0, 8)} …`),
               onResult: result => {
@@ -605,28 +572,18 @@ function mountPanel(): void {
             },
           );
 
-          const applyVerification = (verify: Array<{ id: string; stillThere: boolean }> | undefined): ExecResult[] => {
-            const reconciled = reconcileDeletedResults(results, verify);
-            const corrections: AuditEvent[] = [];
-            for (let index = 0; index < results.length; index += 1) {
-              if (results[index].status === reconciled[index].status) continue;
-              const row = state.rows.find(item => item.id === reconciled[index].id);
-              if (row) row.result = reconciled[index];
-              corrections.push(execResultToAudit(reconciled[index]));
-            }
-            appendAudit(corrections);
-            results.splice(0, results.length, ...reconciled);
-            renderRows();
-            return reconciled;
-          };
-
-          let verify: Array<{ id: string; stillThere: boolean }> | undefined;
-          try {
-            verify = await verifyDeleted(transport, ids);
-          } catch {
-            setHint('删除后复核失败，未确认的结果不会记为完成');
+          const { results: reconciled, verify } = await verifyAndReconcile(transport, ids, results);
+          const corrections: AuditEvent[] = [];
+          for (let index = 0; index < results.length; index += 1) {
+            if (results[index].status === reconciled[index].status) continue;
+            const row = state.rows.find(item => item.id === reconciled[index].id);
+            if (row) row.result = reconciled[index];
+            corrections.push(execResultToAudit(reconciled[index]));
           }
-          const reconciled = applyVerification(verify);
+          appendAudit(corrections);
+          results.splice(0, results.length, ...reconciled);
+          renderRows();
+
           const still = verify?.filter(entry => entry.stillThere).length ?? 0;
           if (verify) {
             try {
@@ -637,13 +594,18 @@ function mountPanel(): void {
             }
           }
           setHint(`完成：已验证删除 ${reconciled.filter(r => r.status === 'deleted').length} 条，仍在列表 ${still} 条${verify ? '' : '（复核失败）'}${skipBox.checked ? '（未备份快照）' : ''}`);
+          // One-click delete done: refresh the page so the deleted session actually leaves
+          // the sidebar. Only when the verify confirmed nothing is still there (or failed
+          // to confirm — a torn refresh beats a stale list that still shows the session).
+          if (verify && still === 0) {
+            location.reload();
+          }
         } catch (error) {
           setHint(`执行异常中止：${(error as Error).message}`);
         }
       } finally {
         closeGate(false);
         deleting = false;
-        dryBox.checked = true;
         syncApplyLabel();
         applyBtn.disabled = false;
         previewBtn.disabled = false;
