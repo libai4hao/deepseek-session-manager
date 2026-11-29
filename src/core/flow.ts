@@ -1,6 +1,9 @@
-import type { GuardCode, ParsedLink, SessionMeta, Transport } from './types';
+import type { ExecResult, GuardCode, ParsedLink, SessionMeta, Transport } from './types';
 import { guardLink } from './guard';
-import { listSessions } from './repository';
+import { getMessages, listSessions, verifyDeleted } from './repository';
+import { assertUsableBackups, buildSnapshot } from './snapshot';
+import type { Snapshot } from './snapshot';
+import { reconcileDeletedResults } from './executor';
 
 export type ClassifiedAction = 'delete' | 'reject' | 'skip';
 
@@ -85,4 +88,31 @@ export function assertDeletable(
   if (meta.updatedAt !== expectedUpdatedAt) {
     throw new Error(`${id} 在确认后已更新`);
   }
+}
+
+export async function captureSnapshots(
+  transport: Transport,
+  metas: SessionMeta[],
+): Promise<Snapshot[]> {
+  const snapshots: Snapshot[] = [];
+  for (const meta of metas) {
+    const messages = await getMessages(transport, meta.id);
+    snapshots.push(buildSnapshot(meta, messages));
+  }
+  assertUsableBackups(snapshots);
+  return snapshots;
+}
+
+export async function verifyAndReconcile(
+  transport: Transport,
+  ids: string[],
+  results: ExecResult[],
+): Promise<{ results: ExecResult[]; verify?: Array<{ id: string; stillThere: boolean }> }> {
+  let verify: Array<{ id: string; stillThere: boolean }> | undefined;
+  try {
+    verify = await verifyDeleted(transport, ids);
+  } catch {
+    verify = undefined;
+  }
+  return { results: reconcileDeletedResults(results, verify), verify };
 }

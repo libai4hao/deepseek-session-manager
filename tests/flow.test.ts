@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
-import { assertDeletable, buildDeleteGate, classifyLinks } from '../src/core/flow';
+import { assertDeletable, buildDeleteGate, captureSnapshots, classifyLinks, verifyAndReconcile } from '../src/core/flow';
 import { buildIndex } from '../src/core/guard';
-import type { ApiResult, ParsedLink, SessionMeta } from '../src/core/types';
+import type { ApiResult, ExecResult, ParsedLink, SessionMeta } from '../src/core/types';
 
 const A = 'a'.repeat(36);
 const B = 'b'.repeat(36);
@@ -78,5 +78,53 @@ describe('buildDeleteGate', () => {
     ]);
     const sessions = await buildDeleteGate(transport, ['c'.repeat(36)]);
     expect(sessions.map(s => s.id)).toEqual([A, B]);
+  });
+});
+
+function messagesTransport(messages: unknown[]) {
+  return {
+    async get<T>(path: string): Promise<ApiResult<T>> {
+      if (path.includes('history_messages')) {
+        return { http: 200, code: 0, data: { chat_messages: messages } } as ApiResult<T>;
+      }
+      throw new Error('unexpected get: ' + path);
+    },
+    async post<T>(): Promise<ApiResult<T>> { return { http: 200, code: 0 } as ApiResult<T>; },
+  };
+}
+
+describe('captureSnapshots', () => {
+  it('builds one snapshot per meta from its messages', async () => {
+    const transport = messagesTransport([
+      { message_id: 1, role: 'user', inserted_at: 1, fragments: [{ type: 'text', content: 'hi' }] },
+    ]);
+    const snapshots = await captureSnapshots(transport, [sessions[0]]);
+    expect(snapshots).toHaveLength(1);
+    expect(snapshots[0]).toMatchObject({ id: A, messageCount: 1 });
+  });
+  it('throws when a captured snapshot is empty', async () => {
+    await expect(captureSnapshots(messagesTransport([]), [sessions[0]])).rejects.toThrow(/快照为空/);
+  });
+});
+
+describe('verifyAndReconcile', () => {
+  it('reconciles against a successful verification', async () => {
+    const transport = gateTransport([{ chat_sessions: [], has_more: false }]);
+    const results: ExecResult[] = [
+      { id: A, status: 'deleted', attempts: 1, ms: 1 },
+      { id: B, status: 'noop', attempts: 1, ms: 1 },
+    ];
+    const { results: out } = await verifyAndReconcile(transport, [A, B], results);
+    expect(out.map(r => r.status)).toEqual(['deleted', 'deleted']);
+  });
+  it('degrades to failed when verification fails', async () => {
+    const transport = {
+      async get<T>(): Promise<ApiResult<T>> { throw new Error('network down'); },
+      async post<T>(): Promise<ApiResult<T>> { return { http: 200, code: 0 } as ApiResult<T>; },
+    };
+    const results: ExecResult[] = [{ id: A, status: 'deleted', attempts: 1, ms: 1 }];
+    const { results: out, verify } = await verifyAndReconcile(transport, [A], results);
+    expect(verify).toBeUndefined();
+    expect(out[0]).toMatchObject({ status: 'failed', reason: 'VERIFY_FAILED' });
   });
 });
