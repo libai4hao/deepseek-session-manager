@@ -38,6 +38,7 @@ await build({
   outfile: resolve(root, 'dist/dsx.user.js'),
   banner: { js: header },
   legalComments: 'none',
+  define: { __DSX_VERSION__: JSON.stringify(pkg.version) },
 });
 
 await build({

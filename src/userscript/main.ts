@@ -12,6 +12,10 @@ import type { ExecResult, ParsedLink, SessionMeta, Transport } from '../core/typ
 import { execResultToAudit, toAuditLine, type AuditEvent } from '../core/audit';
 
 const HOST_ID = 'dsx-host';
+// Injected by scripts/build.mjs so the panel can show which build is actually running
+// (the "I updated but it still behaves the old way" case is otherwise undiagnosable).
+declare const __DSX_VERSION__: string;
+const VERSION = typeof __DSX_VERSION__ === 'string' ? __DSX_VERSION__ : 'dev';
 const AUDIT_KEY = 'dsx:audit:v1';
 const AUDIT_CAP = 200;
 // Opt-in: skip the snapshot download and its SAVED confirmation. Off by default because
@@ -125,6 +129,7 @@ function mountPanel(): void {
       .head { display: flex; align-items: center; justify-content: space-between; padding: 10px 12px;
               border-bottom: 1px solid #f3f4f6; font-weight: 600; }
       .head small { font-weight: 400; color: #6b7280; margin-left: 6px; }
+      .head .ver { color: #c0c4cc; font-size: 11px; }
       .x { cursor: pointer; color: #9ca3af; font-size: 16px; padding: 0 4px; }
       textarea { margin: 10px 12px 6px; height: 84px; resize: vertical; border: 1px solid #e5e7eb; border-radius: 8px;
                  padding: 8px; font: 12px/1.5 ui-monospace, Consolas, monospace; outline: none; }
@@ -154,12 +159,15 @@ function mountPanel(): void {
       .hint { flex: 1; font-size: 11px; color: #6b7280; overflow: hidden; line-height: 1.35;
               max-height: 44px; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical;
               word-break: break-word; }
+      .gatebox { padding: 10px 12px; border-top: 1px solid #f3f4f6; background: #fffbeb; font-size: 12px; color: #92400e; }
+      .gatebox .gtxt { margin-bottom: 8px; line-height: 1.45; word-break: break-all; }
+      .gatebox .gbtns { display: flex; gap: 8px; }
+      .gatebox #gsave { background: #059669; border-color: #059669; color: #fff; }
     </style>
     <div class="wrap">
       <div class="ball">DSX</div>
       <div class="panel">
-        <div class="head"><span>DeepSeek 会话管家<small>链接 → 侧栏定位 → 删除</small></span><span class="x">×</span></div>
-        <textarea placeholder="每行一个会话链接，例如：&#10;https://chat.deepseek.com/a/chat/s/&lt;id&gt;"></textarea>
+        <div class="head"><span>DeepSeek 会话管家<small>链接 → 侧栏定位 → 删除</small><small class="ver">v${VERSION}</small></span><span class="x">×</span></div>        <textarea placeholder="每行一个会话链接，例如：&#10;https://chat.deepseek.com/a/chat/s/&lt;id&gt;"></textarea>
         <div class="bar">
           <button id="fill">定位当前会话</button>
           <button id="preview">解析并预览</button>
@@ -167,6 +175,10 @@ function mountPanel(): void {
           <label class="dry warn" title="开启后跳过快照下载与 SAVED 确认：删除不可恢复，没有备份"><input type="checkbox" id="noshot">不下载快照</label>
         </div>
         <div class="rows"><div class="empty">粘贴链接后点「解析并预览」。</div></div>
+        <div class="gatebox" hidden>
+          <div class="gtxt"></div>
+          <div class="gbtns"><button id="gsave">已保存，继续删除</button><button id="gcancel">取消</button></div>
+        </div>
         <div class="foot">
           <button class="danger" id="apply">执行删除</button>
           <button id="audit">审计</button>
@@ -213,6 +225,32 @@ function mountPanel(): void {
   const setHint = (text: string): void => {
     hint.textContent = text;
   };
+
+  // The old flow asked for a typed "SAVED" in a native prompt. In testing that read as
+  // "I clicked 确定 and nothing happened" (empty input cancels), so the confirmation is
+  // an explicit in-panel button pair instead.
+  const gateBox = shadow.querySelector<HTMLDivElement>('.gatebox')!;
+  const gateText = shadow.querySelector<HTMLDivElement>('.gtxt')!;
+  const gateSave = shadow.querySelector<HTMLButtonElement>('#gsave')!;
+  const gateCancel = shadow.querySelector<HTMLButtonElement>('#gcancel')!;
+  let gateResolve: ((ok: boolean) => void) | null = null;
+
+  const closeGate = (ok: boolean): void => {
+    gateBox.hidden = true;
+    const resolve = gateResolve;
+    gateResolve = null;
+    resolve?.(ok);
+  };
+
+  const askSaved = (fileName: string): Promise<boolean> =>
+    new Promise<boolean>(resolve => {
+      gateText.textContent = `快照已下载：${fileName}。确认文件在浏览器下载列表里（不是“失败/已删除”）后点「已保存，继续删除」；点「取消」不会删除任何会话。`;
+      gateBox.hidden = false;
+      gateResolve = resolve;
+    });
+
+  gateSave.addEventListener('click', () => closeGate(true));
+  gateCancel.addEventListener('click', () => closeGate(false));
 
   ball.addEventListener('click', () => panel.classList.toggle('open'));
   shadow.querySelector('.x')!.addEventListener('click', () => panel.classList.remove('open'));
@@ -495,8 +533,10 @@ function mountPanel(): void {
               snapshots.push(buildSnapshot(meta, messages));
             }
             assertUsableBackups(snapshots);
-            download(`dsx-snapshots-${stamp()}.json`, JSON.stringify(snapshots, null, 2));
-            if (prompt('已触发快照下载。请确认文件已成功保存后输入 SAVED；未保存或下载失败请输入其他内容取消：') !== 'SAVED') {
+            const snapName = `dsx-snapshots-${stamp()}.json`;
+            download(snapName, JSON.stringify(snapshots, null, 2));
+            setHint(`快照下载已触发：${snapName}；确认已保存后点面板里的「已保存，继续删除」`);
+            if (!(await askSaved(snapName))) {
               setHint('未确认快照保存成功，已取消删除');
               return;
             }
@@ -582,6 +622,7 @@ function mountPanel(): void {
           setHint(`执行异常中止：${(error as Error).message}`);
         }
       } finally {
+        closeGate(false);
         deleting = false;
         dryBox.checked = true;
         syncApplyLabel();
