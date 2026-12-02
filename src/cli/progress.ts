@@ -145,11 +145,9 @@ export function mergeResults(
 
   for (const result of results) {
     const status: ProgressStatus =
-      result.status === 'noop'
-        ? 'failed'
-        : result.status === 'skipped' && result.reason === 'ABORTED'
-          ? 'aborted'
-          : (result.status as ProgressStatus);
+      result.status === 'skipped' && result.reason === 'ABORTED'
+        ? 'aborted'
+        : (result.status as ProgressStatus);
 
     base.entries[result.id] = {
       status,

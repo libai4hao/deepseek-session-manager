@@ -5,7 +5,7 @@ import { dedupeLinks, parseLinks, splitLines } from '../core/parser';
 import { buildIndex } from '../core/guard';
 import { listSessions } from '../core/repository';
 import { runQueue } from '../core/executor';
-import { assertDeletable, buildDeleteGate, captureSnapshots, classifyLinks, GATE_TTL_MS, verifyAndReconcile } from '../core/flow';
+import { assertDeletable, buildDeleteGate, classifyLinks, GATE_TTL_MS, streamSnapshots, verifyAndReconcile } from '../core/flow';
 import { HARD_BATCH_LIMIT, exceedsBatchLimit } from '../core/batch';
 import { locateSession, sessionIdFromHref } from './sidebar';
 import type { ExecResult, ParsedLink, SessionMeta, Transport } from '../core/types';
@@ -56,8 +56,10 @@ function stamp(): string {
   return new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
 }
 
-function download(name: string, content: string, type = 'application/json'): void {
-  const blob = new Blob([content], { type: `${type};charset=utf-8` });
+function download(name: string, content: string | BlobPart[], type = 'application/json'): void {
+  // Blob parts are not concatenated by us: passing the array keeps the browser in charge of
+  // the final buffer, so a 50-session export never needs one giant JS string.
+  const blob = new Blob(Array.isArray(content) ? content : [content], { type: `${type};charset=utf-8` });
   const url = URL.createObjectURL(blob);
   const anchor = document.createElement('a');
   anchor.href = url;
@@ -182,6 +184,7 @@ function mountPanel(): void {
         </div>
         <div class="foot">
           <button class="danger" id="apply">执行删除</button>
+          <button id="stop" hidden title="处理完当前这一条后停下，已删的不会回滚">停止后续</button>
           <button id="audit">审计</button>
           <span class="hint"></span>
         </div>
@@ -201,7 +204,9 @@ function mountPanel(): void {
   const previewBtn = shadow.querySelector<HTMLButtonElement>('#preview')!;
   const auditBtn = shadow.querySelector<HTMLButtonElement>('#audit')!;
   const fillBtn = shadow.querySelector<HTMLButtonElement>('#fill')!;
+  const stopBtn = shadow.querySelector<HTMLButtonElement>('#stop')!;
   let deleting = false;
+  let stopRequested = false;
 
   // The red button must not look live while dry-run is on: that silent no-op read as a
   // dead button in testing (2026-11-29), because the only feedback was one clipped line.
@@ -463,6 +468,14 @@ function mountPanel(): void {
 
   previewBtn.addEventListener('click', () => void refresh());
 
+  stopBtn.addEventListener('click', () => {
+    if (!deleting || stopRequested) return;
+    stopRequested = true;
+    stopBtn.disabled = true;
+    // Closing the panel would not cancel anything: say what actually happens instead.
+    setHint('已请求停止：当前这一条会处理完，之后的条目不再发送删除请求');
+  });
+
   applyBtn.addEventListener('click', () => {
     if (deleting) return;
     void (async () => {
@@ -503,9 +516,12 @@ function mountPanel(): void {
       }
 
       deleting = true;
+      stopRequested = false;
       applyBtn.disabled = true;
       previewBtn.disabled = true;
       fillBtn.disabled = true;
+      stopBtn.hidden = false;
+      stopBtn.disabled = false;
 
       try {
         // The listing from refresh() is still the one the preview was built on
@@ -537,9 +553,18 @@ function mountPanel(): void {
               }
               metas.push(meta);
             }
-            const snapshots = await captureSnapshots(transport, metas);
+            // Stream one snapshot at a time into blob parts: the array variant held every
+            // session as an object, then as one JSON string, then as a Blob — three or four
+            // copies of the whole backup at the worst possible moment.
+            const parts: BlobPart[] = ['['];
+            await streamSnapshots(transport, metas, (snapshot, index, total) => {
+              setHint(`生成快照 ${index + 1}/${total}…`);
+              parts.push(`${index === 0 ? '\n' : ',\n'}${JSON.stringify(snapshot)}`);
+            });
+            parts.push('\n]\n');
+
             const snapName = `dsx-snapshots-${stamp()}.json`;
-            download(snapName, JSON.stringify(snapshots, null, 2));
+            download(snapName, parts);
             setHint(`快照下载已触发：${snapName}；确认已保存后点面板里的「已保存，继续删除」`);
             if (!(await askSaved(snapName))) {
               setHint('未确认快照保存成功，已取消删除');
@@ -571,7 +596,14 @@ function mountPanel(): void {
           const results = await runQueue(
             transport,
             ids,
-            { intervalMs: 500, batchSize: 20, batchPauseMs: 10_000, retries: 2, shape: 'auto' },
+            {
+              intervalMs: 500,
+              batchSize: 20,
+              batchPauseMs: 10_000,
+              retries: 2,
+              shape: 'auto',
+              shouldStop: () => stopRequested,
+            },
             {
               beforeDelete: async id => {
                 let index = gateIndex;
@@ -612,7 +644,8 @@ function mountPanel(): void {
               setHint('会话列表刷新失败，不影响已完成的删除复核');
             }
           }
-          setHint(`完成：已验证删除 ${reconciled.filter(r => r.status === 'deleted').length} 条，仍在列表 ${still} 条${verify ? '' : '（复核失败）'}${skipBox.checked ? '（未备份快照）' : ''}`);
+          const stopped = results.filter(r => r.reason === 'USER_STOP').length;
+          setHint(`完成：已验证删除 ${reconciled.filter(r => r.status === 'deleted').length} 条，仍在列表 ${still} 条${stopped > 0 ? `，已按停止请求跳过 ${stopped} 条` : ''}${verify ? '' : '（复核失败）'}${skipBox.checked ? '（未备份快照）' : ''}`);
           // One-click delete done: refresh the page so the deleted session actually leaves
           // the sidebar. Only when the verify confirmed nothing is still there; a failed
           // verify keeps the page so the user can see which sessions are still listed.
@@ -625,6 +658,8 @@ function mountPanel(): void {
       } finally {
         closeGate(false);
         deleting = false;
+        stopRequested = false;
+        stopBtn.hidden = true;
         syncApplyLabel();
         applyBtn.disabled = false;
         previewBtn.disabled = false;
@@ -636,6 +671,35 @@ function mountPanel(): void {
   renderRows();
 }
 
+/**
+ * DeepSeek is a SPA: switching conversations changes the URL without a page load, so a
+ * one-shot highlight at boot only marks the session you arrived on. Watch the navigation
+ * APIs instead of polling — `pushState`/`replaceState` plus `popstate` covers clicks,
+ * back/forward and programmatic jumps.
+ */
+function watchRouteChanges(onNavigate: (sessionId: string) => void): void {
+  let lastHref = location.href;
+
+  const handle = (): void => {
+    if (location.href === lastHref) return;
+    lastHref = location.href;
+    const id = sessionIdFromHref(location.href);
+    if (id) onNavigate(id);
+  };
+
+  const wrap = (original: History['pushState']): History['pushState'] =>
+    function patched(this: History, ...args: Parameters<History['pushState']>) {
+      const result = original.apply(this, args);
+      window.dispatchEvent(new Event('dsx:navigate'));
+      return result;
+    };
+
+  history.pushState = wrap(history.pushState);
+  history.replaceState = wrap(history.replaceState);
+  window.addEventListener('popstate', handle);
+  window.addEventListener('dsx:navigate', handle);
+}
+
 function boot(): void {
   if (location.pathname.startsWith('/share/')) {
     mountShareNotice();
@@ -643,13 +707,19 @@ function boot(): void {
   }
   mountPanel();
 
+  const highlight = (id: string): void => {
+    window.setTimeout(() => {
+      void locateSession(id);
+    }, 700);
+  };
+
   // Feature 1: highlight the conversation you are currently reading in the sidebar.
   const currentId = sessionIdFromHref(location.href);
-  if (currentId) {
-    window.setTimeout(() => {
-      void locateSession(currentId);
-    }, 700);
-  }
+  if (currentId) highlight(currentId);
+
+  // Feature 1b: keep doing it after in-app navigation, which used to leave the highlight
+  // pinned to whatever session the tab was opened on.
+  watchRouteChanges(highlight);
 }
 
 if (document.readyState === 'loading') {

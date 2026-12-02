@@ -141,17 +141,18 @@ describe('resume bookkeeping', () => {
     expect(completedIds(verified)).toEqual(new Set(['a']));
   });
 
-  it('does not trust an unverified noop and maps ABORTED skips to aborted', () => {
+  it('maps ABORTED skips to aborted and leaves user stops resumable', () => {
     const next = mergeResults(undefined, [
-      { id: 'a', status: 'noop', attempts: 1, ms: 10 },
-      { id: 'b', status: 'aborted', attempts: 0, ms: 0 },
-      { id: 'c', status: 'skipped', attempts: 0, ms: 0, reason: 'ABORTED' },
+      { id: 'a', status: 'aborted', attempts: 0, ms: 0 },
+      { id: 'b', status: 'skipped', attempts: 0, ms: 0, reason: 'ABORTED' },
+      { id: 'c', status: 'skipped', attempts: 0, ms: 0, reason: 'USER_STOP' },
     ]);
 
-    expect(next.entries.a.status).toBe('failed');
-    expect(next.entries.a.verifiedAt).toBeUndefined();
+    expect(next.entries.a.status).toBe('aborted');
     expect(next.entries.b.status).toBe('aborted');
-    expect(next.entries.c.status).toBe('aborted');
+    expect(next.entries.c.status).toBe('skipped');
+    expect(next.entries.c.verifiedAt).toBeUndefined();
+    expect(completedIds(next)).toEqual(new Set());
   });
 
   it('does not mark deletions complete when verification fails or still finds them', () => {

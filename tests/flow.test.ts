@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { assertDeletable, buildDeleteGate, captureSnapshots, classifyLinks, verifyAndReconcile } from '../src/core/flow';
+import { assertDeletable, buildDeleteGate, captureSnapshots, classifyLinks, streamSnapshots, verifyAndReconcile } from '../src/core/flow';
 import { buildIndex } from '../src/core/guard';
 import type { ApiResult, ExecResult, ParsedLink, SessionMeta } from '../src/core/types';
 
@@ -107,12 +107,35 @@ describe('captureSnapshots', () => {
   });
 });
 
+describe('streamSnapshots', () => {
+  it('hands each snapshot over as soon as it is captured', async () => {
+    const transport = messagesTransport([
+      { message_id: 1, role: 'user', inserted_at: 1, fragments: [{ type: 'text', content: 'hi' }] },
+    ]);
+    const seen: Array<[string, number, number]> = [];
+
+    await streamSnapshots(transport, [sessions[0]], (snapshot, index, total) => {
+      seen.push([snapshot.id, index, total]);
+    });
+
+    expect(seen).toEqual([[A, 0, 1]]);
+  });
+
+  it('fails on an empty capture before calling the callback', async () => {
+    const seen: string[] = [];
+    await expect(streamSnapshots(messagesTransport([]), [sessions[0]], snapshot => {
+      seen.push(snapshot.id);
+    })).rejects.toThrow(/快照为空/);
+    expect(seen).toEqual([]);
+  });
+});
+
 describe('verifyAndReconcile', () => {
   it('reconciles against a successful verification', async () => {
     const transport = gateTransport([{ chat_sessions: [], has_more: false }]);
     const results: ExecResult[] = [
       { id: A, status: 'deleted', attempts: 1, ms: 1 },
-      { id: B, status: 'noop', attempts: 1, ms: 1 },
+      { id: B, status: 'deleted', attempts: 1, ms: 1 },
     ];
     const { results: out } = await verifyAndReconcile(transport, [A, B], results);
     expect(out.map(r => r.status)).toEqual(['deleted', 'deleted']);

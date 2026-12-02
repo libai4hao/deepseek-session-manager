@@ -101,16 +101,36 @@ export function assertDeletable(
   }
 }
 
+/**
+ * Capture one snapshot at a time and hand it straight to the caller.
+ *
+ * The browser cannot afford the array variant: 50 long sessions held as objects, then as
+ * one JSON string, then as a Blob peaks at three or four copies at once. Streaming lets the
+ * panel serialise each snapshot into its blob parts and drop the object immediately.
+ */
+export async function streamSnapshots(
+  transport: Transport,
+  metas: SessionMeta[],
+  onSnapshot: (snapshot: Snapshot, index: number, total: number) => void | Promise<void>,
+): Promise<void> {
+  for (let index = 0; index < metas.length; index += 1) {
+    const meta = metas[index];
+    const messages = await getMessages(transport, meta.id);
+    const snapshot = buildSnapshot(meta, messages);
+    // Fail before the caller writes anything it would have to take back.
+    assertUsableBackups([snapshot]);
+    await onSnapshot(snapshot, index, metas.length);
+  }
+}
+
 export async function captureSnapshots(
   transport: Transport,
   metas: SessionMeta[],
 ): Promise<Snapshot[]> {
   const snapshots: Snapshot[] = [];
-  for (const meta of metas) {
-    const messages = await getMessages(transport, meta.id);
-    snapshots.push(buildSnapshot(meta, messages));
-  }
-  assertUsableBackups(snapshots);
+  await streamSnapshots(transport, metas, snapshot => {
+    snapshots.push(snapshot);
+  });
   return snapshots;
 }
 

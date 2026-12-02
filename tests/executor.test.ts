@@ -33,23 +33,20 @@ const fastOptions = (overrides: Partial<ExecOptions> = {}): ExecOptions => ({
 });
 
 describe('reconcileDeletedResults', () => {
-  it('requires verification for both deleted and noop outcomes', () => {
+  it('serves the verdict only from the re-listing', () => {
     const results = [
       { id: 'a', status: 'deleted' as const, attempts: 1, ms: 1 },
-      { id: 'b', status: 'noop' as const, attempts: 1, ms: 1 },
+      { id: 'b', status: 'deleted' as const, attempts: 1, ms: 1 },
       { id: 'c', status: 'failed' as const, attempts: 1, ms: 1 },
-      { id: 'd', status: 'noop' as const, attempts: 1, ms: 1 },
     ];
 
     expect(reconcileDeletedResults(results, [
       { id: 'a', stillThere: false },
       { id: 'b', stillThere: true },
-      { id: 'd', stillThere: false },
     ]).map(result => [result.status, result.reason])).toEqual([
       ['deleted', undefined],
       ['failed', 'VERIFY_STILL_THERE'],
       ['failed', undefined],
-      ['deleted', undefined],
     ]);
     expect(reconcileDeletedResults(results, undefined).every(result => result.status === 'failed')).toBe(true);
   });
@@ -132,6 +129,24 @@ describe('runQueue', () => {
     expect(bodies).toEqual([{ chat_session_id: IDS[0] }]);
     expect(results[0]).toMatchObject({ status: 'failed', attempts: 1 });
     expect(results[0].reason).toContain('PRE_DELETE_VALIDATION_FAILED');
+  });
+
+  it('stops after the current item when the caller asks', async () => {
+    const { transport, bodies } = makeTransport([]);
+    let handled = 0;
+    const results = await runQueue(
+      transport,
+      IDS,
+      fastOptions({ shouldStop: () => handled >= 1 }),
+      { onResult: () => { handled += 1; } },
+    );
+
+    expect(bodies).toHaveLength(1);
+    expect(results.map(result => [result.status, result.reason])).toEqual([
+      ['deleted', undefined],
+      ['skipped', 'USER_STOP'],
+      ['skipped', 'USER_STOP'],
+    ]);
   });
 
   it('does not touch the network in dry-run mode', async () => {

@@ -36,13 +36,22 @@ export async function runQueue(
 
   const results: ExecResult[] = [];
   let aborted = false;
+  let stopped = false;
   let consecutiveValidationFailures = 0;
 
   for (let index = 0; index < ids.length; index += 1) {
     const id = ids[index];
 
-    if (aborted) {
-      const skipped: ExecResult = { id, status: 'skipped', attempts: 0, ms: 0, reason: 'ABORTED' };
+    if (!aborted && !stopped && options.shouldStop?.()) stopped = true;
+
+    if (aborted || stopped) {
+      const skipped: ExecResult = {
+        id,
+        status: 'skipped',
+        attempts: 0,
+        ms: 0,
+        reason: aborted ? 'ABORTED' : 'USER_STOP',
+      };
       results.push(skipped);
       hooks.onResult?.(skipped);
       continue;
@@ -200,9 +209,9 @@ export function reconcileDeletedResults(
       return { ...result, status: 'deleted', reason: 'VERIFIED_AFTER_TIMEOUT', uncertain: false };
     }
 
-    if (result.status !== 'deleted' && result.status !== 'noop') return result;
+    if (result.status !== 'deleted') return result;
     if (!entry) return { ...result, status: 'failed', reason: 'VERIFY_FAILED' };
     if (entry.stillThere) return { ...result, status: 'failed', reason: 'VERIFY_STILL_THERE' };
-    return result.status === 'noop' ? { ...result, status: 'deleted' } : result;
+    return result;
   });
 }

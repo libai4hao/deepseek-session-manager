@@ -67,7 +67,7 @@ export type GuardCode =
 
 export type DeleteShape = 'single' | 'array';
 
-export type ExecStatus = 'deleted' | 'noop' | 'failed' | 'aborted' | 'skipped';
+export type ExecStatus = 'deleted' | 'failed' | 'aborted' | 'skipped';
 
 export interface ExecResult {
   id: string;
@@ -92,6 +92,8 @@ export interface ExecOptions {
   backoff?: number[];
   forbiddenCooldownMs?: number;
   sleep?: (ms: number) => Promise<void>;
+  /** Checked before each item: true leaves the rest of the queue as skipped(USER_STOP). */
+  shouldStop?: () => boolean;
 }
 
 export interface ExecHooks {
