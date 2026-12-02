@@ -7,17 +7,19 @@ import { dedupeLinks, parseLinks, sanitizeLinkForReport, splitLines } from '../c
 import { buildIndex } from '../core/guard';
 import { getAccountId, getMessages, listSessions } from '../core/repository';
 import { runQueue } from '../core/executor';
-import { assertDeletable, buildDeleteGate, classifyLinks, verifyAndReconcile } from '../core/flow';
+import { assertDeletable, buildDeleteGate, classifyLinks, GATE_TTL_MS, verifyAndReconcile } from '../core/flow';
 import { buildSnapshot, snapshotFileName, snapshotMatchesMeta, validateSnapshot, assertUsableBackups } from '../core/snapshot';
 import { decryptSnapshot, encryptSnapshot, encryptedSnapshotFileName, validateEncryptedSnapshot } from './snapshot-crypto';
 import { execResultToAudit, hashId, toAuditLine, type AuditEvent } from '../core/audit';
 import type { ExecResult, SessionMeta } from '../core/types';
-import { parseArgs, USAGE, type CliArgs } from './args';
+import { parseArgs, parseDecryptArgs, USAGE, type CliArgs } from './args';
 import { checkResumeAccount, completedIds, markSnapshots, mergeResults, progressPath, readProgress, reusableSnapshots, writeProgress } from './progress';
 import { HARD_BATCH_LIMIT, exceedsBatchLimit } from '../core/batch';
 import { readStorageState, type AccountState } from './state';
 import { renderMarkdown, resolveExitCode, type PlanItem, type Report, type ReportMode } from './report';
 import { ensureWebCrypto } from './runtime';
+import { acquireDirLock } from './lock';
+import { decryptSnapshotFile } from './decrypt';
 
 const BASE_URL = 'https://chat.deepseek.com';
 const CONFIRM_THRESHOLD = 5;
@@ -47,8 +49,68 @@ function formatTime(updatedAt?: number): string {
 }
 
 function maskTitle(title: string, masked: boolean): string {
-  if (!masked) return title;
-  return title.length <= 2 ? '***' : `${title.slice(0, 2)}***`;
+  // Full mask: `--mask-title` promises the title is gone, so the first two characters
+  // must not survive either (they are often the only identifying part).
+  return masked ? '***' : title;
+}
+
+function runDecrypt(argv: string[]): number {
+  let args;
+  try {
+    args = parseDecryptArgs(argv);
+  } catch (error) {
+    console.error((error as Error).message);
+    console.error(USAGE);
+    return 2;
+  }
+
+  if (args.help) {
+    console.log(USAGE);
+    return 0;
+  }
+  if (!args.input) {
+    console.error('需要 --in 指定加密快照文件（*.enc.json）。');
+    console.error(USAGE);
+    return 2;
+  }
+
+  const password = process.env.DSX_SNAPSHOT_PASSWORD;
+  if (!password) {
+    console.error('解密需要口令：请设置环境变量 DSX_SNAPSHOT_PASSWORD 后重试。');
+    return 2;
+  }
+
+  try {
+    const outcome = decryptSnapshotFile({ input: args.input, output: args.output, force: args.force, password });
+    console.log(`已解密：${outcome.output}（会话 ${outcome.id.slice(0, 8)}…，${outcome.messageCount} 段消息）`);
+    return 0;
+  } catch (error) {
+    console.error(`解密失败：${error instanceof Error ? error.message : String(error)}`);
+    return 3;
+  }
+}
+
+/**
+ * One writer per output directory: `progress.json` is replaced wholesale on every flush,
+ * so two concurrent runs would erase each other's verdicts.
+ */
+function holdDirLock(outDir: string): () => void {
+  const lock = acquireDirLock(outDir);
+  let released = false;
+  const release = (): void => {
+    if (released) return;
+    released = true;
+    lock.release();
+  };
+
+  process.once('exit', release);
+  for (const signal of ['SIGINT', 'SIGTERM'] as const) {
+    process.once(signal, () => {
+      release();
+      process.exit(signal === 'SIGINT' ? 130 : 143);
+    });
+  }
+  return release;
 }
 
 function printPlan(items: PlanItem[]): void {
@@ -70,9 +132,12 @@ function printPlan(items: PlanItem[]): void {
 async function main(): Promise<number> {
   ensureWebCrypto();
 
+  const argv = process.argv.slice(2);
+  if (argv[0] === 'snapshot' && argv[1] === 'decrypt') return runDecrypt(argv.slice(2));
+
   let args: CliArgs;
   try {
-    args = parseArgs(process.argv.slice(2));
+    args = parseArgs(argv);
   } catch (error) {
     console.error((error as Error).message);
     console.error(USAGE);
@@ -125,6 +190,16 @@ async function main(): Promise<number> {
   if (!state.token) {
     console.error('缺少登录凭证：用 --state 指向 Playwright storageState，或设置 DSX_TOKEN。');
     return 3;
+  }
+
+  // Claim the output directory before the first network read: two runs listing 14 pages in
+  // parallel only to fail on the lock afterwards is wasted time and extra API traffic.
+  let releaseLock: () => void;
+  try {
+    releaseLock = holdDirLock(args.out);
+  } catch (error) {
+    console.error(error instanceof Error ? error.message : String(error));
+    return 2;
   }
 
   const transport = createFetchTransport({
@@ -231,7 +306,7 @@ async function main(): Promise<number> {
   }
 
 
-  mkdirSync(outDir, { recursive: true });
+  // The lock (and its directory) is already held since before the first listing.
 
   // Audit and progress are flushed per item from here on: a crash or a killed terminal
   // must not erase the record of deletions that already happened.
@@ -362,11 +437,18 @@ async function main(): Promise<number> {
     }
 
     console.log('');
-    // One fresh listing for the whole queue builds the gate once; assertDeletable then
-    // checks existence/pin/updatedAt per item against it (per-item re-listing tripled
-    // the wait for no extra safety).
+    // One listing builds the gate; it is re-read once it is older than GATE_TTL_MS so the
+    // staleness window is bounded (see core/flow.ts). `expectedUpdatedAt` deliberately stays
+    // the preview value: that is the version the user approved, so any drift must fail closed.
     const expectedUpdatedAt = new Map(ids.map(id => [id, metaById.get(id)?.updatedAt]));
     let gateIndex: Map<string, SessionMeta> | null = null;
+    let gateBuiltAt = 0;
+    const refreshGate = async (): Promise<Map<string, SessionMeta>> => {
+      const index = buildIndex(await buildDeleteGate(transport, ids));
+      gateIndex = index;
+      gateBuiltAt = Date.now();
+      return index;
+    };
     results = await runQueue(
       transport,
       ids,
@@ -379,10 +461,13 @@ async function main(): Promise<number> {
       },
       {
         beforeDelete: async id => {
-          if (!gateIndex) {
-            gateIndex = buildIndex(await buildDeleteGate(transport, ids));
+          let index = gateIndex;
+          if (!index || Date.now() - gateBuiltAt > GATE_TTL_MS) {
+            const stale = index !== null;
+            index = await refreshGate();
+            if (stale) console.log(`[gate] 复核缓存已超过 ${Math.round(GATE_TTL_MS / 1000)}s，重新读取会话列表`);
           }
-          assertDeletable(id, gateIndex, expectedUpdatedAt.get(id)!, { protectPinned: args.protectPinned });
+          assertDeletable(id, index, expectedUpdatedAt.get(id)!, { protectPinned: args.protectPinned });
         },
         onStart: (id, position, total) => {
           process.stdout.write(`[${position + 1}/${total}] ${id.slice(0, 8)} … `);
@@ -488,6 +573,7 @@ async function main(): Promise<number> {
   console.log(`报告与审计已写入 ${outDir}`);
 
   const rejected = plan.filter(item => item.action === 'reject').length;
+  releaseLock();
   return resolveExitCode({
     mode,
     rejected,

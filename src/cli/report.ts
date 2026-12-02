@@ -60,6 +60,21 @@ function fmtTime(updatedAt?: number): string {
   return new Date(updatedAt * 1000).toLocaleString('zh-CN', { hour12: false });
 }
 
+/**
+ * Session titles and API error text are external input: a `|`, a newline or a raw HTML
+ * tag would break the table structure (or render as markup in viewers that allow it).
+ */
+export function escapeMarkdownTableCell(value: string): string {
+  return value
+    .replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/g, '')
+    .replace(/[\r\n\t]+/g, ' ')
+    .replace(/\\/g, '\\\\')
+    .replace(/\|/g, '\\|')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;');
+}
+
 export function renderMarkdown(report: Report): string {
   const lines: string[] = [];
   const modeLabel =
@@ -90,7 +105,10 @@ export function renderMarkdown(report: Report): string {
         : item.action === 'skip'
           ? `skip: ${item.code ?? '-'}`
           : `reject: ${item.code ?? '-'}`;
-    lines.push(`| ${status} | ${item.title ?? '-'} | ${fmtTime(item.updatedAt)} | ${item.id ?? '-'} | ${item.detail ?? '-'} |`);
+    const cell = (value: string): string => escapeMarkdownTableCell(value);
+    lines.push(
+      `| ${cell(status)} | ${cell(item.title ?? '-')} | ${fmtTime(item.updatedAt)} | ${cell(item.id ?? '-')} | ${cell(item.detail ?? '-')} |`,
+    );
   }
 
   if (report.summary) {

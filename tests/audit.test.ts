@@ -29,6 +29,15 @@ describe('redactSecrets', () => {
     expect(redactSecrets('https://user:pass@example.com/path')).not.toContain('user:pass');
   });
 
+  it('masks generic credential parameters a pasted link may carry', () => {
+    const text = '/profile?password=example-secret&sig=abc123&api_key=k-9';
+    const out = redactSecrets(text);
+    expect(out).not.toContain('example-secret');
+    expect(out).not.toContain('abc123');
+    expect(out).not.toContain('k-9');
+    expect(out).toContain('password=***');
+  });
+
   it('leaves ordinary error text untouched', () => {
     expect(redactSecrets('HTTP 500 upstream timeout')).toBe('HTTP 500 upstream timeout');
   });

@@ -82,4 +82,16 @@ describe('sanitizeLinkForReport', () => {
     const link = parseLink('https://user:pass@example.com/path?token=secret#fragment');
     expect(sanitizeLinkForReport(link)).toBe('https://example.com/path');
   });
+
+  it('strips the query from a relative paste instead of keeping it verbatim', () => {
+    const link = parseLink('/profile?password=example-secret');
+    expect(link.kind).toBe('bad');
+    expect(sanitizeLinkForReport(link)).toBe('https://chat.deepseek.com/profile');
+  });
+
+  it('masks credential parameters even when the URL cannot be parsed', () => {
+    const link = parseLink('chat.deepseek.com/path?password=example-secret&sig=abc123');
+    expect(sanitizeLinkForReport(link)).not.toContain('example-secret');
+    expect(sanitizeLinkForReport(link)).not.toContain('abc123');
+  });
 });

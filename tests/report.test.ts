@@ -68,4 +68,29 @@ describe('renderMarkdown', () => {
     expect(markdown).toContain('| export-failed |');
     expect(markdown).not.toContain('| exported |');
   });
+
+  it('escapes titles and error text that would break the table', () => {
+    const hostile: Report = {
+      ...report('EXPORTED'),
+      items: [{
+        link: 'https://chat.deepseek.com/a/chat/s/a',
+        kind: 'session',
+        id: 'a|b',
+        title: '我的|私人\n聊天 <b>x</b>',
+        action: 'delete',
+        detail: '第一行\r\n第二行',
+      }],
+      results: [{ id: 'a|b', status: 'failed', attempts: 1, ms: 3, reason: 'bad|reason' }],
+    };
+
+    const markdown = renderMarkdown(hostile);
+    const rows = markdown.split('\n').filter(line => line.startsWith('| '));
+
+    expect(rows).toHaveLength(3);
+    expect(markdown).toContain('我的\\|私人 聊天 &lt;b&gt;x&lt;/b&gt;');
+    expect(markdown).toContain('failed (bad\\|reason)');
+    expect(markdown).toContain('第一行 第二行');
+    expect(markdown).not.toContain('<b>x</b>');
+    expect(markdown).not.toContain('私人\n聊天');
+  });
 });

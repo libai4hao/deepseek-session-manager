@@ -41,6 +41,8 @@ export interface ApiResult<T = unknown> {
   data?: T;
   detail?: unknown;
   raw?: unknown;
+  /** Server-suggested wait (Retry-After), already converted to milliseconds. */
+  retryAfterMs?: number;
 }
 
 export type ApiErrorKind =
@@ -73,6 +75,11 @@ export interface ExecResult {
   attempts: number;
   ms: number;
   reason?: string;
+  /**
+   * The delete request was sent but its outcome is unknown (client-side timeout).
+   * The server may have completed it; only the post-run re-listing can tell.
+   */
+  uncertain?: boolean;
 }
 
 export interface ExecOptions {

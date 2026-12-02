@@ -86,9 +86,21 @@ node dist/dsx-cli.mjs --state auth.json --file links.txt --apply --yes --resume
 
 # 加密快照（口令不进命令行、不进报告）
 DSX_SNAPSHOT_PASSWORD='...' node dist/dsx-cli.mjs --state auth.json --file links.txt --apply --yes --snapshot-encrypt
+
+# 解密加密快照（默认输出同目录同名 .json）
+DSX_SNAPSHOT_PASSWORD='...' node dist/dsx-cli.mjs snapshot decrypt --in dsx-out/snapshots/20260101_xxx.enc.json
 ```
 
-也可用环境变量 `DSX_TOKEN` / `DSX_COOKIE` 代替 `--state`。从 storageState 取凭证时只读 `chat.deepseek.com` 的 `userToken`，Cookie 只带浏览器在 chat 站点本来就会发的那些（`.deepseek.com` 域级 + `chat.deepseek.com` 主机级）；`api.` / `platform.` / `share.` 等子域专属 Cookie 不会转发，需要时用 `DSX_COOKIE` 显式指定。常用选项见 `node dist/dsx-cli.mjs --help`；输出（`report.json`、`report.md`、`audit.jsonl`、`snapshots/`、`progress.json`）默认写到 `./dsx-out`。
+PowerShell 里不能用上面那种 `VAR=值 命令` 前置赋值，也不能用行尾 `\` 续行：
+
+```powershell
+$env:DSX_SNAPSHOT_PASSWORD = "your-password"
+node .\dist\dsx-cli.mjs --state .\auth.json --file .\links.txt --apply --yes --snapshot-encrypt
+node .\dist\dsx-cli.mjs snapshot decrypt --in .\dsx-out\snapshots\20260101_xxx.enc.json
+Remove-Item Env:DSX_SNAPSHOT_PASSWORD
+```
+
+也可用环境变量 `DSX_TOKEN` / `DSX_COOKIE` 代替 `--state`。从 storageState 取凭证时只读 `chat.deepseek.com` 的 `userToken`；Cookie 只带浏览器在 chat 站点删除请求上本来就会发的那些（`.deepseek.com` 域级 + `chat.deepseek.com` 主机级，且 `path` 覆盖 `/api/v0/chat_session/delete`、`expires` 未过期）——`api.` / `platform.` / `share.` 等子域专属 Cookie 与 `/account` 这类路径限定 Cookie 都不转发，需要时用 `DSX_COOKIE` 显式指定。常用选项见 `node dist/dsx-cli.mjs --help`；输出（`report.json`、`report.md`、`audit.jsonl`、`snapshots/`、`progress.json`）默认写到 `./dsx-out`。同一输出目录同时只允许一个进程：第二个进程会拿到 `输出目录已被另一个 dsx 进程占用` 并退出（码 2），避免两个进程互相覆盖 `progress.json`；异常退出留下的锁按"本机进程已死 / 超过 30 分钟"自动接管。
 
 退出码：`0` 成功，`2` 部分失败或被拒绝，`3` 鉴权/接口失败。
 
@@ -101,10 +113,11 @@ DSX_SNAPSHOT_PASSWORD='...' node dist/dsx-cli.mjs --state auth.json --file links
 | Dry-run 默认开（仅 CLI） | CLI 不加 `--apply` 不调删除接口、也不写快照；油猴已改为默认不预演、点删除即删（勾选"仅预演"才预演） |
 | 归属校验 | 列表未命中即拒绝，返回 `NOT_FOUND`，不会试着删一下看看 |
 | 快照前置 | CLI 实际删除前先拉全文落盘，复用快照须匹配会话 id 与 `updatedAt`；油猴默认跳过快照（点删除即删，无确认），取消勾选"不下载快照"后才下载并要求确认保存 |
-| 删除前最终校验 | 删除开始前一次性重拉列表并缓存；每次实际 POST 前用缓存重验目标归属、置顶与 `updatedAt`（CLI），目标消失、归属变化或已更新即中止后续删除 |
+| 删除前校验 | 删除开始前重拉列表建立缓存，之后每次实际 POST 前用该缓存重验目标归属、置顶与 `updatedAt`；缓存超过 30s 会重新拉取再验，所以**校验新鲜度是"最后一次刷新 + 30 秒"**，不是逐请求实时校验。目标消失、归属变化、已更新或已被置顶即拒绝（单条跳过，连续 3 条才会中止整批） |
 | 批量确认 | 仅 CLI 超过 5 条需 `--yes`；单次硬上限 50 条；油猴无二次确认 |
 | 置顶保护 | `pinned` 会话默认跳过，`--include-pinned` 才处理 |
-| 审计与脱敏 | 只记会话 id/标题/时间/结果；token、cookie 从不落盘；错误文本过 `redactSecrets` |
+| 删除超时 | 请求已发出但等不到响应时记为"结果未知"，只有删后复核确认目标已消失才改判为成功（`VERIFIED_AFTER_TIMEOUT`）；普通的 4xx/5xx 失败不会被改成成功 |
+| 审计与脱敏 | 只记会话 id/标题/时间/结果；token、cookie 从不落盘；错误文本过 `redactSecrets`（含 `password`/`sig`/`api_key` 等通用凭据参数）；`--mask-title` 把标题整段替换为 `***`；`report.md` 的表格字段统一转义，标题里的 `\|`、换行、HTML 标签不会破坏结构 |
 
 **数据落在哪**：快照是明文全文，CLI 写在 `dsx-out/snapshots/`，油猴走浏览器下载目录；加 `--snapshot-encrypt` 后落盘的是 `*.enc.json`（scrypt 派生密钥 + AES-256-GCM，口令只存在环境变量）。审计在 CLI 是 `audit.jsonl`，在油猴是 `chat.deepseek.com` 域下的 `localStorage`（只含会话 id、标题、时间、结果，不含凭证）。两处都由 `.gitignore` 或站点隔离兜住，但需要自己定期清理。
 
@@ -116,7 +129,7 @@ DSX_SNAPSHOT_PASSWORD='...' node dist/dsx-cli.mjs --state auth.json --file links
 - **风控**：高频删除可能触发验证码或临时限制；工具默认串行与分批，但不保证零风险。
 - **侧栏不是无限列表**：实测只加载约 100 条，滚动未观察到追加加载，更早的会话可能只在接口里有。所以定位只在已加载范围内有效，找不到时提示“侧栏未加载”，存在性仍只认 `fetch_page`，不影响删除。
 - **默认明文**：快照与审计默认是明文落盘；`--snapshot-encrypt` 只加密快照，审计仍明文（但只有 id、标题、时间、结果）。涉密会话建议开启加密并定期清档。
-- **加密口令不可找回**：`DSX_SNAPSHOT_PASSWORD` 丢了，`*.enc.json` 就解不开；文件头只有 KDF 参数，没有校验位以外的线索。
+- **加密口令不可找回**：`DSX_SNAPSHOT_PASSWORD` 丢了，`*.enc.json` 就解不开；文件头只有 KDF 参数，没有校验位以外的线索。口令在手上时用 `dsx snapshot decrypt --in <file>` 还原成明文 JSON。
 - **MV3 壳不自动更新**：`dist/extension` 是本地加载的目录，代码更新后要在 `chrome://extensions` 点重新加载。
 
 ## 仓库结构
@@ -124,7 +137,7 @@ DSX_SNAPSHOT_PASSWORD='...' node dist/dsx-cli.mjs --state auth.json --file links
 ```
 src/core/        纯逻辑：parser / http / repository / guard / executor / snapshot / audit（双端可用，不含 node: 导入）
 src/userscript/  油猴面板与 MV3 content script 共用（Shadow DOM，单文件产物）
-src/cli/         命令行：参数、storageState 解析、快照加密、断点续跑、报告（可用 node: 能力）
+src/cli/         命令行：参数、storageState 解析、输出目录锁、快照加解密、断点续跑、报告（可用 node: 能力）
 tests/           vitest 单测
 docs/            方案、接口、选型、开源对照、开发计划、打包发布
 scripts/build.mjs  esbuild 构建 + MV3 打包（dist/extension/）

@@ -32,7 +32,13 @@ export function redactSecrets(text: string): string {
     .replace(/Bearer\s+[A-Za-z0-9._~+/-]+=*/gi, 'Bearer ***')
     .replace(/(["']?cookie["']?\s*[=:]\s*)(?!Bearer\s)(?:"[^"]*"|'[^']*'|[^&\r\n}]+)/gi, '$1***')
     .replace(/(["']?(?:token|authorization)["']?\s*[=:]\s*)(?!Bearer\s)(?:"[^"]*"|'[^']*'|[^&\s;,}]+)/gi, '$1***')
-    .replace(/(https?:\/\/)[^/\s:@]+:[^/\s@]+@/gi, '$1***@');
+    .replace(/(https?:\/\/)[^/\s:@]+:[^/\s@]+@/gi, '$1***@')
+    // Generic credential parameter names: a pasted link may carry the secret under a name
+    // none of the rules above know about (`?password=`, `?sig=`, `?api_key=`…).
+    .replace(
+      /([?&](?:password|passwd|pwd|secret|api_?key|access_?key|private_?key|credential|sig|signature)=)[^&#\s]+/gi,
+      '$1***',
+    );
 }
 
 export async function hashId(value: string): Promise<string> {

@@ -41,8 +41,10 @@ export function sanitizeLinkForReport(link: ParsedLink): string {
   if (link.kind === 'session' && link.id) return `https://${HOST}/a/chat/s/${link.id}`;
 
   const redacted = redactSecrets(link.raw);
+  // Resolve against the chat host so a relative paste (`/a/chat/s/x?token=…`) is stripped
+  // the same way an absolute one is. Falling back to raw text kept the whole query alive.
   try {
-    const url = new URL(redacted);
+    const url = new URL(redacted, `https://${HOST}`);
     url.username = '';
     url.password = '';
     url.search = '';

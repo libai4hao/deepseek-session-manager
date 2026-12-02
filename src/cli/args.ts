@@ -42,6 +42,7 @@ export const USAGE = `DSX - DeepSeek 会话管家 (CLI)
 用法:
   dsx --url <链接> [--url <链接> ...] [选项]
   dsx --file <链接清单.txt> [选项]
+  dsx snapshot decrypt --in <快照.enc.json> [--out <输出.json>] [--force]
 
 输入:
   --url <link>          会话链接或裸 session id，可重复
@@ -60,7 +61,7 @@ export const USAGE = `DSX - DeepSeek 会话管家 (CLI)
   --snapshot-encrypt    快照加密（口令取环境变量 DSX_SNAPSHOT_PASSWORD）
   --resume              断点续跑：跳过已完成项、复用已有快照（读 <out>/progress.json）
   --include-pinned      连置顶会话一起删（默认跳过）
-  --mask-title          报告与审计中隐去标题
+  --mask-title          报告与审计中隐去标题（整段替换为 ***）
 
 节奏:
   --interval <ms>       每条之间的间隔，默认 500
@@ -70,11 +71,55 @@ export const USAGE = `DSX - DeepSeek 会话管家 (CLI)
   --timeout <ms>        单次请求超时，默认 30000（1000–600000）
 
 输出:
-  --out <dir>           报告/快照/审计输出目录，默认 ./dsx-out
+  --out <dir>           报告/快照/审计输出目录，默认 ./dsx-out（同一目录同时只允许一个进程）
+
+解密:
+  dsx snapshot decrypt --in <file>   解密 --snapshot-encrypt 生成的快照
+                        口令取环境变量 DSX_SNAPSHOT_PASSWORD；默认输出同目录的 .json
+                        --out <file> 指定输出；已存在需加 --force
 
 退出码:
   0 成功   2 部分失败或被拒绝   3 鉴权/接口失败
 `;
+
+export interface DecryptArgs {
+  input: string;
+  output?: string;
+  force: boolean;
+  help: boolean;
+}
+
+export function parseDecryptArgs(argv: string[]): DecryptArgs {
+  const args: DecryptArgs = { input: '', force: false, help: false };
+
+  for (let index = 0; index < argv.length; index += 1) {
+    const flag = argv[index];
+
+    switch (flag) {
+      case '--in': {
+        args.input = takeValue(argv, index + 1, flag);
+        index += 1;
+        break;
+      }
+      case '--out': {
+        args.output = takeValue(argv, index + 1, flag);
+        index += 1;
+        break;
+      }
+      case '--force':
+        args.force = true;
+        break;
+      case '--help':
+      case '-h':
+        args.help = true;
+        break;
+      default:
+        throw new Error(`未知参数：${flag}`);
+    }
+  }
+
+  return args;
+}
 
 function takeValue(argv: string[], index: number, flag: string): string {
   const value = argv[index];

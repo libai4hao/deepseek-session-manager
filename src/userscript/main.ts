@@ -5,7 +5,7 @@ import { dedupeLinks, parseLinks, splitLines } from '../core/parser';
 import { buildIndex } from '../core/guard';
 import { listSessions } from '../core/repository';
 import { runQueue } from '../core/executor';
-import { assertDeletable, buildDeleteGate, captureSnapshots, classifyLinks, verifyAndReconcile } from '../core/flow';
+import { assertDeletable, buildDeleteGate, captureSnapshots, classifyLinks, GATE_TTL_MS, verifyAndReconcile } from '../core/flow';
 import { HARD_BATCH_LIMIT, exceedsBatchLimit } from '../core/batch';
 import { locateSession, sessionIdFromHref } from './sidebar';
 import type { ExecResult, ParsedLink, SessionMeta, Transport } from '../core/types';
@@ -552,24 +552,33 @@ function mountPanel(): void {
           const expectedUpdatedAt = new Map(targets.map(row => [row.id as string, row.updatedAt]));
 
           setHint('开始删除…');
-          // One fresh listing for the whole queue: per-item re-listing tripled the wait
-          // (14 pages × 100 for this account) without adding a real gate.
+          // One listing builds the gate, refreshed once it is older than GATE_TTL_MS:
+          // per-item re-listing tripled the wait (14 pages × 100) for no real gain, but a
+          // cache with no expiry would keep deleting against a batch-start snapshot.
           let gateIndex: Map<string, SessionMeta> | null = null;
+          let gateBuiltAt = 0;
+          const refreshGate = async (): Promise<Map<string, SessionMeta>> => {
+            const finalSessions = await buildDeleteGate(transport, ids, (page, collected) =>
+              setHint(`删除前复核… 第 ${page} 页 / ${collected} 条`),
+            );
+            const index = buildIndex(finalSessions);
+            gateIndex = index;
+            gateBuiltAt = Date.now();
+            state.sessions = finalSessions;
+            state.index = index;
+            return index;
+          };
           const results = await runQueue(
             transport,
             ids,
             { intervalMs: 500, batchSize: 20, batchPauseMs: 10_000, retries: 2, shape: 'auto' },
             {
               beforeDelete: async id => {
-                if (!gateIndex) {
-                  const finalSessions = await buildDeleteGate(transport, ids, (page, collected) =>
-                    setHint(`删除前复核… 第 ${page} 页 / ${collected} 条`),
-                  );
-                  gateIndex = buildIndex(finalSessions);
-                  state.sessions = finalSessions;
-                  state.index = gateIndex;
+                let index = gateIndex;
+                if (!index || Date.now() - gateBuiltAt > GATE_TTL_MS) {
+                  index = await refreshGate();
                 }
-                assertDeletable(id, gateIndex, expectedUpdatedAt.get(id)!, { protectPinned: true });
+                assertDeletable(id, index, expectedUpdatedAt.get(id)!, { protectPinned: true });
               },
               onStart: (id, position, total) => setHint(`[${position + 1}/${total}] ${id.slice(0, 8)} …`),
               onResult: result => {

@@ -4,6 +4,12 @@ import type { ApiResult, DeleteShape, ExecHooks, ExecOptions, ExecResult, Transp
 const defaultSleep = (ms: number): Promise<void> => new Promise(resolve => setTimeout(resolve, ms));
 const DEFAULT_BACKOFF = [1000, 2000, 4000];
 
+/**
+ * A single stale target must not kill the batch (fail-closed per item, not per run),
+ * but a *run* of them means the listing moved under us — stop before firing the queue.
+ */
+const MAX_CONSECUTIVE_VALIDATION_FAILURES = 3;
+
 export function deleteSession(
   transport: Transport,
   id: string,
@@ -30,6 +36,7 @@ export async function runQueue(
 
   const results: ExecResult[] = [];
   let aborted = false;
+  let consecutiveValidationFailures = 0;
 
   for (let index = 0; index < ids.length; index += 1) {
     const id = ids[index];
@@ -59,13 +66,17 @@ export async function runQueue(
     let retriesUsed = 0;
     let lastReason = 'UNKNOWN';
     let lastMs = 0;
+    let lastUncertain = false;
     let outcome: ExecResult | null = null;
 
     while (outcome === null) {
       try {
         await hooks.beforeDelete?.(id, index, ids.length);
+        consecutiveValidationFailures = 0;
       } catch (error) {
         const message = error instanceof Error ? error.message : String(error);
+        consecutiveValidationFailures += 1;
+        aborted = consecutiveValidationFailures >= MAX_CONSECUTIVE_VALIDATION_FAILURES;
         outcome = {
           id,
           status: 'failed',
@@ -73,7 +84,6 @@ export async function runQueue(
           ms: lastMs,
           reason: `PRE_DELETE_VALIDATION_FAILED: ${message}`,
         };
-        aborted = true;
         break;
       }
 
@@ -91,6 +101,8 @@ export async function runQueue(
         } else {
           const isTimeout = error instanceof Error && (error.name === 'AbortError' || message.includes('超时'));
           lastReason = isTimeout ? `TIMEOUT: ${message}` : message;
+          // The POST was dispatched; a client-side abort says nothing about the server.
+          lastUncertain = isTimeout;
         }
       }
       lastMs = Date.now() - started;
@@ -104,6 +116,8 @@ export async function runQueue(
         }
         break;
       }
+
+      lastUncertain = false;
 
       const kind = classifyResult(response);
 
@@ -144,7 +158,10 @@ export async function runQueue(
         if (retriesUsed < options.retries) {
           const backoffIndex = retriesUsed;
           retriesUsed += 1;
-          await sleep(kind === 'forbidden' ? cooldownMs : backoff[Math.min(backoffIndex, backoff.length - 1)] ?? 4000);
+          // A server-provided Retry-After beats our own guess; no header keeps the old pacing.
+          const wait = response.retryAfterMs
+            ?? (kind === 'forbidden' ? cooldownMs : backoff[Math.min(backoffIndex, backoff.length - 1)] ?? 4000);
+          await sleep(wait);
           continue;
         }
         break;
@@ -159,6 +176,7 @@ export async function runQueue(
       attempts: requests,
       ms: lastMs,
       reason: lastReason,
+      ...(lastUncertain ? { uncertain: true } : {}),
     };
     results.push(final);
     hooks.onResult?.(final);
@@ -172,8 +190,17 @@ export function reconcileDeletedResults(
   verify: Array<{ id: string; stillThere: boolean }> | undefined,
 ): ExecResult[] {
   return results.map(result => {
-    if (result.status !== 'deleted' && result.status !== 'noop') return result;
     const entry = verify?.find(item => item.id === result.id);
+
+    // A request we sent but never got an answer to: only the re-listing may decide.
+    // Never promote an ordinary failure — a 4xx/5xx answer is evidence the delete did not happen.
+    if (result.uncertain && result.status === 'failed') {
+      if (!entry) return { ...result, status: 'failed', reason: 'VERIFY_FAILED', uncertain: true };
+      if (entry.stillThere) return { ...result, status: 'failed', reason: 'VERIFY_STILL_THERE', uncertain: false };
+      return { ...result, status: 'deleted', reason: 'VERIFIED_AFTER_TIMEOUT', uncertain: false };
+    }
+
+    if (result.status !== 'deleted' && result.status !== 'noop') return result;
     if (!entry) return { ...result, status: 'failed', reason: 'VERIFY_FAILED' };
     if (entry.stillThere) return { ...result, status: 'failed', reason: 'VERIFY_STILL_THERE' };
     return result.status === 'noop' ? { ...result, status: 'deleted' } : result;

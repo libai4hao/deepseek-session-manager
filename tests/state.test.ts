@@ -90,4 +90,31 @@ describe('readStorageState', () => {
     expect(readStorageState(file).token).toBeUndefined();
     expect(readStorageState(file).cookieHeader).toBeUndefined();
   });
+
+  it('drops cookies whose path never reaches the delete endpoint', () => {
+    const file = writeState({
+      cookies: [
+        { name: 'root', value: 'r', domain: '.deepseek.com', path: '/' },
+        { name: 'account', value: 'a', domain: '.deepseek.com', path: '/account' },
+        { name: 'api', value: 'b', domain: '.deepseek.com', path: '/api' },
+        { name: 'chat_page', value: 'c', domain: 'chat.deepseek.com', path: '/a/chat' },
+      ],
+    });
+
+    expect(readStorageState(file).cookieHeader).toBe('root=r; api=b');
+  });
+
+  it('drops expired cookies but keeps session cookies', () => {
+    const nowSeconds = Math.floor(Date.now() / 1000);
+    const file = writeState({
+      cookies: [
+        { name: 'dead', value: 'd', domain: '.deepseek.com', expires: nowSeconds - 60 },
+        { name: 'live', value: 'l', domain: '.deepseek.com', expires: nowSeconds + 3600 },
+        { name: 'session', value: 's', domain: '.deepseek.com', expires: -1 },
+        { name: 'no_expiry', value: 'n', domain: '.deepseek.com' },
+      ],
+    });
+
+    expect(readStorageState(file).cookieHeader).toBe('live=l; session=s; no_expiry=n');
+  });
 });

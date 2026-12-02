@@ -64,6 +64,17 @@ export function classifyLinks(
   });
 }
 
+/**
+ * How long a delete-gate listing may be reused before it is re-read.
+ *
+ * The gate is one listing for the whole queue: re-listing per item tripled the wait on a
+ * 14-page account (~1400 sessions) for no extra safety on its own. A TTL bounds the
+ * staleness window instead of pretending it is zero — inside the window a session that
+ * was edited or pinned elsewhere is still deletable. 30s keeps the cost at ~1 extra
+ * listing per run while cutting the window from "whole batch" to "last half minute".
+ */
+export const GATE_TTL_MS = 30_000;
+
 export async function buildDeleteGate(
   transport: Transport,
   ids: readonly string[],

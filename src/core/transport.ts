@@ -1,4 +1,4 @@
-import { ApiFailure, normalizeApiResult } from './http';
+import { ApiFailure, normalizeApiResult, parseRetryAfter } from './http';
 import type { ApiResult, Transport } from './types';
 
 export interface FetchTransportOptions {
@@ -25,17 +25,18 @@ export function createFetchTransport(options: FetchTransportOptions): Transport 
       });
 
       let payload: unknown;
+      const retryAfterMs = parseRetryAfter(response.headers.get('retry-after'));
       try {
         payload = await response.json();
       } catch (error) {
         if (error instanceof Error && error.name === 'AbortError') throw error;
         throw new ApiFailure(
-          normalizeApiResult(response.status, undefined),
+          normalizeApiResult(response.status, undefined, retryAfterMs),
           `接口响应不是合法 JSON（http=${response.status}, path=${path}）`,
         );
       }
 
-      return normalizeApiResult(response.status, payload);
+      return normalizeApiResult(response.status, payload, retryAfterMs);
     } finally {
       clearTimeout(timeout);
     }

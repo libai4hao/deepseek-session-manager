@@ -53,10 +53,36 @@ describe('reconcileDeletedResults', () => {
     ]);
     expect(reconcileDeletedResults(results, undefined).every(result => result.status === 'failed')).toBe(true);
   });
+
+  it('promotes a timed-out request only when the re-listing proves it is gone', () => {
+    const timedOut = [
+      { id: 'gone', status: 'failed' as const, attempts: 3, ms: 30_000, reason: 'TIMEOUT: 请求超时', uncertain: true },
+      { id: 'alive', status: 'failed' as const, attempts: 3, ms: 30_000, reason: 'TIMEOUT: 请求超时', uncertain: true },
+      { id: 'unverified', status: 'failed' as const, attempts: 3, ms: 30_000, reason: 'TIMEOUT: 请求超时', uncertain: true },
+    ];
+
+    const reconciled = reconcileDeletedResults(timedOut, [
+      { id: 'gone', stillThere: false },
+      { id: 'alive', stillThere: true },
+    ]);
+
+    expect(reconciled[0]).toMatchObject({ status: 'deleted', reason: 'VERIFIED_AFTER_TIMEOUT', uncertain: false });
+    expect(reconciled[1]).toMatchObject({ status: 'failed', reason: 'VERIFY_STILL_THERE' });
+    expect(reconciled[2]).toMatchObject({ status: 'failed', reason: 'VERIFY_FAILED', uncertain: true });
+  });
+
+  it('never turns a plain failure into a success', () => {
+    const reconciled = reconcileDeletedResults(
+      [{ id: 'rejected', status: 'failed', attempts: 1, ms: 5, reason: 'biz_code=40003' }],
+      [{ id: 'rejected', stillThere: false }],
+    );
+
+    expect(reconciled[0]).toMatchObject({ status: 'failed', reason: 'biz_code=40003' });
+  });
 });
 
 describe('runQueue', () => {
-  it('stops before a delete when final validation fails', async () => {
+  it('skips a single stale target but keeps deleting the rest', async () => {
     const { transport, bodies } = makeTransport([]);
     const validated: string[] = [];
     const results = await runQueue(transport, IDS, fastOptions(), {
@@ -66,11 +92,22 @@ describe('runQueue', () => {
       },
     });
 
-    expect(validated).toEqual(IDS.slice(0, 2));
-    expect(bodies).toEqual([{ chat_session_id: IDS[0] }]);
+    expect(validated).toEqual(IDS);
+    expect(bodies).toEqual([{ chat_session_id: IDS[0] }, { chat_session_id: IDS[2] }]);
     expect(results[1]).toMatchObject({ status: 'failed', attempts: 0 });
     expect(results[1].reason).toContain('PRE_DELETE_VALIDATION_FAILED');
-    expect(results[2]).toMatchObject({ status: 'skipped', reason: 'ABORTED' });
+    expect(results[2]).toMatchObject({ status: 'deleted' });
+  });
+
+  it('stops the queue after three consecutive validation failures', async () => {
+    const { transport, bodies } = makeTransport([]);
+    const results = await runQueue(transport, IDS, fastOptions(), {
+      beforeDelete: () => { throw new Error('listing moved'); },
+    });
+
+    expect(bodies).toHaveLength(0);
+    expect(results.map(result => result.status)).toEqual(['failed', 'failed', 'failed']);
+    expect(results.every(result => result.reason?.includes('PRE_DELETE_VALIDATION_FAILED'))).toBe(true);
   });
 
   it.each([503, 422])('revalidates before another POST after HTTP %i', async status => {
@@ -278,5 +315,38 @@ describe('runQueue', () => {
 
     expect(results[0].status).toBe('failed');
     expect(results[0].reason).toMatch(/^TIMEOUT:/);
+  });
+
+  it('marks an exhausted timeout as uncertain, but not a plain network error', async () => {
+    const timeoutTransport: Transport = {
+      async get<T>(): Promise<ApiResult<T>> { return { http: 200, code: 0 } as ApiResult<T>; },
+      async post<T>(): Promise<ApiResult<T>> { throw new Error('请求超时（30000ms）：/api/v0/chat_session/delete'); },
+    };
+    const resetTransport: Transport = {
+      async get<T>(): Promise<ApiResult<T>> { return { http: 200, code: 0 } as ApiResult<T>; },
+      async post<T>(): Promise<ApiResult<T>> { throw new Error('ECONNRESET'); },
+    };
+
+    const timedOut = await runQueue(timeoutTransport, [IDS[0]], fastOptions({ retries: 1 }));
+    const reset = await runQueue(resetTransport, [IDS[0]], fastOptions({ retries: 1 }));
+
+    expect(timedOut[0]).toMatchObject({ status: 'failed', uncertain: true });
+    expect(reset[0].uncertain).toBeUndefined();
+  });
+
+  it('honours a server-provided Retry-After over its own backoff', async () => {
+    const sleeps: number[] = [];
+    const { transport } = makeTransport([
+      () => ({ http: 429, code: 429, retryAfterMs: 7_000 }),
+      () => ({ http: 200, code: 0 }),
+    ]);
+
+    const results = await runQueue(transport, [IDS[0]], fastOptions({
+      retries: 1,
+      sleep: async ms => { sleeps.push(ms); },
+    }));
+
+    expect(sleeps).toEqual([7_000]);
+    expect(results[0].status).toBe('deleted');
   });
 });

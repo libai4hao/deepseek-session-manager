@@ -14,7 +14,7 @@ export class ApiFailure extends Error {
  * DeepSeek web wraps business payloads in { code, msg, data: { biz_code, biz_msg, biz_data } }.
  * HTTP 200 with code 40003 means the bearer token is invalid.
  */
-export function normalizeApiResult<T = unknown>(http: number, payload: unknown): ApiResult<T> {
+export function normalizeApiResult<T = unknown>(http: number, payload: unknown, retryAfterMs?: number): ApiResult<T> {
   const top = (payload ?? {}) as Record<string, unknown>;
   const wrapper = (top['data'] ?? {}) as Record<string, unknown>;
 
@@ -26,7 +26,29 @@ export function normalizeApiResult<T = unknown>(http: number, payload: unknown):
     data: (wrapper['biz_data'] ?? undefined) as T | undefined,
     detail: top['detail'],
     raw: payload,
+    ...(retryAfterMs === undefined ? {} : { retryAfterMs }),
   };
+}
+
+const MAX_RETRY_AFTER_MS = 300_000;
+
+/**
+ * `Retry-After` is either delta-seconds or an HTTP date. Anything unparsable is ignored
+ * so a broken header never turns into a 0ms busy retry loop.
+ */
+export function parseRetryAfter(value: string | null | undefined, now: number = Date.now()): number | undefined {
+  if (!value) return undefined;
+  const trimmed = value.trim();
+  if (!trimmed) return undefined;
+
+  if (/^\d+$/.test(trimmed)) {
+    const seconds = Number(trimmed);
+    return Math.min(seconds * 1000, MAX_RETRY_AFTER_MS);
+  }
+
+  const at = Date.parse(trimmed);
+  if (Number.isNaN(at)) return undefined;
+  return Math.min(Math.max(at - now, 0), MAX_RETRY_AFTER_MS);
 }
 
 export function classifyResult(result: ApiResult<unknown>): ApiErrorKind {

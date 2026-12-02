@@ -65,18 +65,20 @@
  │  ├─ CLI：默认 preflight；export-only 拉全文写快照后结束；apply 且 >5 条需 --yes，>50 条直接拒绝
  │  └─ 油猴：默认不预演、无确认框；勾选「仅预演」才只列清单
  ▼
-删除开始前一次性重拉列表并缓存（buildDeleteGate）
+删除开始前重拉列表并缓存（buildDeleteGate），缓存 30s 过期后重拉（GATE_TTL_MS）
  ▼
-每次实际 POST 前用缓存复核（assertDeletable）：目标消失 / 归属变化 / 置顶 / updatedAt 变化即中止
+每次实际 POST 前用缓存复核（assertDeletable）：目标消失 / 归属变化 / 置顶 / updatedAt 变化即拒绝该条（连续 3 条才中止整批）
  ▼
 执行 runQueue（串行）
  ├─ deleted       成功
  ├─ failed        重试耗尽 / 业务错误
+ ├─ uncertain     请求已发出但超时无响应（服务端可能已删）
  ├─ aborted       token 失效 → 余下全部 skipped(ABORTED)
  └─ shape switch  422 → 单数体换数组体重试
  ▼
 复核 verifyDeleted（重新拉列表，看是否还在）
- │  └─ deleted/noop 未通过复核 ──→ failed(VERIFY_*)
+ │  ├─ deleted/noop 未通过复核 ──→ failed(VERIFY_*)
+ │  └─ uncertain 且已消失 ──→ deleted(VERIFIED_AFTER_TIMEOUT)；普通 failed 不升级
  ▼
 审计 audit.jsonl（逐条追加）+ report.json/md + progress.json（逐条覆盖，断点续跑账本）
 ```
@@ -89,7 +91,13 @@
 
 **3. 删除参数形态靠 422 探，不靠猜。** 接口返回 `{detail:[{loc:"body.xxx"}]}` 时会指出字段名。先在 `auto` 模式用单数体试一次，`schema` 类错误即切数组体，并在本次运行内缓存（`onShapeDetected`）。形态探测不消耗失败重试预算，因此 `--retries 0` 也至少会发送一次数组体请求。
 
-**4. 快照失败或为空即中止（仅开启时）。** 一旦开启快照，它就是唯一的事后证据，空的 capture 与"没有备份"等价，因此 CLI 在删除前会校验每条快照至少含一段内容，油猴在下载前做同样检查。为了让"省一点磁盘"而放行一个无留档的删除，不划算；CLI 默认生成快照，可用 `--no-snapshot` 显式承担。油猴端按删得快设计：面板上的「不下载快照」开关默认勾选（持久化在 `localStorage` 的 `dsx:skip-snapshot:v1`，存 `'0'` 才恢复快照），点删除即删、无 `SAVED` 确认、无二次确认框，防误触交给 DeepSeek 官方页面。取消勾选后才会下载快照，且因油猴无法观察浏览器下载结果，仍要求用户在面板点「已保存，继续删除」确认。删除开始前一次性重拉列表并缓存（`buildDeleteGate`），之后每次实际 POST（含重试/形态切换）用缓存复核归属、置顶与 `updatedAt`（`assertDeletable`），目标变化即中止后续删除。
+**4. 快照失败或为空即中止（仅开启时）。** 一旦开启快照，它就是唯一的事后证据，空的 capture 与"没有备份"等价，因此 CLI 在删除前会校验每条快照至少含一段内容，油猴在下载前做同样检查。为了让"省一点磁盘"而放行一个无留档的删除，不划算；CLI 默认生成快照，可用 `--no-snapshot` 显式承担。油猴端按删得快设计：面板上的「不下载快照」开关默认勾选（持久化在 `localStorage` 的 `dsx:skip-snapshot:v1`，存 `'0'` 才恢复快照），点删除即删、无 `SAVED` 确认、无二次确认框，防误触交给 DeepSeek 官方页面。取消勾选后才会下载快照，且因油猴无法观察浏览器下载结果，仍要求用户在面板点「已保存，继续删除」确认。删除开始前重拉列表建立校验缓存（`buildDeleteGate`），之后每次实际 POST（含重试/形态切换）用缓存复核归属、置顶与 `updatedAt`（`assertDeletable`）。
+
+**4b. 校验缓存有过期时间，但窗口不为零。** 逐条重拉会让 14 页 × 100 条的账号把等待翻三倍，所以缓存是按批建立的；`GATE_TTL_MS`（30s）到点重拉一次，把"整整一批"的失效窗口压到"最后一次刷新 + 30s"。这是明确的取舍：在这 30 秒内，别处改过或置顶过的会话仍可能被删，文档口径必须写成"TTL 校验"而不是"实时校验"。单条校验失败只让该条失败（fail-closed 到条目，而不是整批），连续 3 条失败才中止——那说明整个列表在脚下变了。
+
+**4c. 超时不是失败，是"不知道"。** 请求已发出、客户端等到超时，服务端可能已经删了。这类结果记 `uncertain`，只有删后复核确认目标已消失才改判 `deleted(VERIFIED_AFTER_TIMEOUT)`；拿到 4xx/5xx 的普通失败一律不升级，避免把真失败写成成功。
+
+**4d. 一个输出目录只有一个写者。** `progress.json` 每次都是整文件替换，两个进程并发会互相抹掉"已删除"记录，`--resume` 于是重删一遍。CLI 在第一次网络读取前就抢 `.dsx.lock`（`openSync(...,'wx')`，内容含 pid/host/startedAt）；同机进程已死或锁龄超过 30 分钟视为陈旧锁，可被接管。CSV/审计不存在追加一致性问题，因为并发根本不会被放进来。
 
 **5. 侧栏不拆 DOM，删完刷新页面。** 删除后前端状态仍持有节点，手工 `remove()` 会导致列表错乱，所以油猴端不碰 React 节点；复核通过且目标确实消失后（`stillThere === 0`）用 `location.reload()` 让页面自行重建列表，复核失败则保留页面供人工查证。
 
